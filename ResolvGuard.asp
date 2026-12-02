@@ -631,7 +631,7 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     </div>
     <div class="section-head"><h3>Domain-scoped exceptions</h3><span class="small-pill" id="pathExceptionCount">Checking…</span></div>
     <div class="card path-exceptions">
-      <div class="card-head"><div><div class="card-title" id="pathExceptionTitle">DNSMasq conditional forwarding</div><div class="card-sub" id="pathExceptionSource">Active primary DNSMasq configuration and referenced files</div></div></div>
+      <div class="card-head"><div><div class="card-title" id="pathExceptionTitle">DNSMasq conditional forwarding</div><div class="card-sub" id="pathExceptionSource">Active primary DNSMasq configuration and upstream files</div></div></div>
       <div id="exceptionList"></div>
       <div class="card-pad" style="padding-top:9px"><p class="desc" id="pathExceptionNote"></p></div>
     </div>
@@ -1227,7 +1227,9 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     const ub=fresh&&d?.unboundDetected===true;
     const pathsCurrent=fresh&&d?.dnsmasqPathsVersion===1&&d.exceptionsReadable===true;
     const defaultRoute=pathsCurrent?d.dnsmasqDisplayDefault:'unknown';
-    const route=ub?(defaultRoute==='unbound'?'dnsmasq':String(d.unboundRoute||'none')):'none';
+    const pathsLimited=pathsCurrent&&d.dnsmasqPathsLimited===true;
+    const observedRoute=pathsLimited?d.dnsmasqObservedDefault:defaultRoute;
+    const route=ub?(observedRoute==='unbound'?'dnsmasq':String(d.unboundRoute||'none')):'none';
     const viaUnbound=route==='dnsmasq'||route==='direct';
     const upstream=viaUnbound?String(d.unboundUpstream||'unknown'):'none';
     $('unboundPathNotice').classList.toggle('hidden',!(viaUnbound&&upstream==='recursive'));
@@ -1239,13 +1241,15 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     // The read-only path inventory never supplies WAN-switching authorization.
     const dnsmasqConfigured=defaultRoute==='stubby';
     const unboundDnsmasqConfigured=defaultRoute==='unbound';
+    const observedStubby=pathsLimited&&observedRoute==='stubby';
+    const observedUnbound=pathsLimited&&observedRoute==='unbound';
     $('pathSafetyNotice').classList.toggle('hidden',!(fresh&&upstream!=='recursive'&&
-      (dnsmasqConfigured||unboundDnsmasqConfigured)&&d.dnsmasqDefaultVerified!==true));
+      (dnsmasqConfigured||unboundDnsmasqConfigured||observedStubby||observedUnbound)&&d.dnsmasqDefaultVerified!==true));
     const wanVerified=verified&&viaStubby;
     const checks=[];
     if(viaUnbound){
-      checks.push({title:'DNSMasq route',state:direct?'Bypassed':unboundDnsmasqConfigured?'Configured':'Route detected',ok:!direct&&unboundDnsmasqConfigured,
-        detail:direct?'DNSMasq DNS disabled in config':unboundDnsmasqConfigured?'Exclusive default: 127.0.0.1:53535 · LAN traffic not traced':'Server: 127.0.0.1:53535 · exclusive default not verified; LAN traffic not traced'});
+      checks.push({title:'DNSMasq route',state:direct?'Bypassed':unboundDnsmasqConfigured?'Configured':observedUnbound?'Configured · inspected':'Route detected',ok:!direct&&unboundDnsmasqConfigured,
+        detail:direct?'DNSMasq DNS disabled in config':unboundDnsmasqConfigured?'Exclusive default: 127.0.0.1:53535 · LAN traffic not traced':observedUnbound?'Default: 127.0.0.1:53535 · general includes not scanned':'Server: 127.0.0.1:53535 · exclusive default not verified; LAN traffic not traced'});
       checks.push({title:'Unbound',state:ubRunning?'Running':'Not running',ok:ubRunning,
         detail:ubPort==='unknown'?'Configured listener unknown':'Configured port '+ubPort+' · live listener not tested'});
       checks.push({title:'Unbound upstream',state:upstream==='stubby'?'Stubby forwarding':upstream==='recursive'?'Recursive mode':upstream==='other'?'Other forwarder':'Unknown',ok:upstream==='stubby'||upstream==='recursive',
@@ -1253,7 +1257,7 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
       if(viaStubby) checks.push({title:'Strict DoT / WAN',state:stubbyVerified&&wanVerified?'Configured':'Not verified',ok:stubbyVerified&&wanVerified,
         detail:stubbyVerified&&wanVerified?'Default path · Stubby TLS · '+active.length+' WAN member(s)':'WAN/Stubby configuration not fully verified'});
     }else{
-      checks.push({title:'DNSMasq default',state:dnsmasqConfigured?'Configured':'Not verified',ok:dnsmasqConfigured,detail:dnsmasqConfigured?'Exclusive default: 127.0.1.1:53 · LAN traffic not traced':'Default upstream not established from the configuration snapshot'});
+      checks.push({title:'DNSMasq default',state:dnsmasqConfigured?'Configured':observedStubby?'Configured · inspected':'Not verified',ok:dnsmasqConfigured,detail:dnsmasqConfigured?'Exclusive default: 127.0.1.1:53 · LAN traffic not traced':observedStubby?'Default: 127.0.1.1:53 · general includes not scanned':'Default upstream not established from the configuration snapshot'});
       checks.push({title:'Stubby Strict DoT',state:stubbyVerified?'Verified':'Not verified',ok:stubbyVerified,detail:'Authenticated TLS configuration'});
       checks.push({title:'WAN pool membership',state:verified?'Verified':'Not verified',ok:verified,detail:'Live WAN rulelist matches '+pool});
       if(ub)checks.push({title:'Unbound',state:ubRunning?'Running':'Not running',ok:ubRunning,detail:'Not identified in active DNSMasq path'});
@@ -1267,11 +1271,11 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     (viaStubby?show:hide)('pathStubbyNode');
     (viaStubby?show:hide)('pathStubbyArrow');
     const finalName=viaStubby?(pool==='unknown'?'WAN pool':pool):upstream==='recursive'?'Recursive DNS':'Upstream DNS';
-    $('pathRouteTitle').textContent=viaUnbound?'LAN → '+(direct?'Unbound':'DNSMasq → Unbound')+(viaStubby?' → Stubby → DoT upstream':upstream==='recursive'?' → Recursive DNS':' → upstream DNS'):!dnsmasqConfigured?'LAN default route not verified':'LAN → DNSMasq → Stubby → DoT upstream';
-    $('pathRouteDescription').textContent=viaUnbound?'Unbound configuration detected · LAN traffic not traced':dnsmasqConfigured?'Configured default forwarding · LAN traffic not traced':'Default route not established · LAN traffic not traced';
+    $('pathRouteTitle').textContent=viaUnbound?'LAN → '+(direct?'Unbound':'DNSMasq → Unbound')+(viaStubby?' → Stubby → DoT upstream':upstream==='recursive'?' → Recursive DNS':' → upstream DNS'):!(dnsmasqConfigured||observedStubby)?'LAN default route not verified':'LAN → DNSMasq → Stubby → DoT upstream';
+    $('pathRouteDescription').textContent=viaUnbound?'Unbound configuration detected · LAN traffic not traced':(dnsmasqConfigured||observedStubby)?'Configured default forwarding · LAN traffic not traced':'Default route not established · LAN traffic not traced';
     $('pathPoolBadge').textContent=viaUnbound&&!viaStubby?'Unbound path':'Pool: '+pool;
     $('pathFeedBadge').textContent=!d?'Feed unavailable':fresh?'Current snapshot':'Stale snapshot';
-    $('pathDnsmasqDetail').textContent=viaUnbound?direct?'DNSMasq DNS bypassed':unboundDnsmasqConfigured?'Exclusive default: Unbound':'Unbound forwarding route detected; not fully verified':checks[0].ok?'Exclusive default: Stubby':'Not verified';
+    $('pathDnsmasqDetail').textContent=viaUnbound?direct?'DNSMasq DNS bypassed':unboundDnsmasqConfigured?'Exclusive default: Unbound':observedUnbound?'Default: Unbound · inspected files':'Unbound forwarding route detected; not fully verified':checks[0].ok?'Exclusive default: Stubby':observedStubby?'Default: Stubby · inspected files':'Not verified';
     $('pathUnboundDetail').textContent=ubRunning?'Process running · port '+ubPort:'Process not running';
     $('pathStubbyDetail').textContent=stubbyVerified?'Strict DoT configured':'Not verified';
     $('pathWanName').textContent=finalName;
@@ -1300,7 +1304,7 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     const ruleCount=rows.length+' forwarding rule'+(rows.length===1?'':'s');
     $('pathScopedSummary').textContent=branched?zoneCount+' · '+ruleCount:'';
     $('pathScopedZones').textContent=branched?zoneCount:'';
-    $('pathDefaultLabel').textContent=(dnsmasqConfigured||unboundDnsmasqConfigured)?'Default DNS':'Default DNS · not verified';
+    $('pathDefaultLabel').textContent=(dnsmasqConfigured||unboundDnsmasqConfigured||observedStubby||observedUnbound)?'Default DNS':'Default DNS · not verified';
     const scopedEndpoints=Array.from(new Set(rows.map(r=>String(r.upstream))));
     $('pathScopedEndpoints').innerHTML=scopedEndpoints.slice(0,6).map(endpoint=>`<code>${esc(endpoint)}</code>`).join('')+
       (scopedEndpoints.length>6?`<small>+ ${scopedEndpoints.length-6} more · see exceptions below</small>`:'');
@@ -1309,11 +1313,11 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
       $('pathRouteDescription').textContent='Configured paths · LAN traffic not traced';
     }
     $('pathExceptionTitle').textContent='DNSMasq conditional forwarding';
-    $('pathExceptionSource').textContent='Primary DNSMasq configuration and referenced files · read-only';
+    $('pathExceptionSource').textContent='Primary DNSMasq configuration and explicit upstream files · read-only';
     $('pathExceptionCount').textContent=direct?'Not applicable':!pathsCurrent?'Unknown':
       rows.length+' rule'+(rows.length===1?'':'s')+' · '+zones.size+' zone'+(zones.size===1?'':'s');
     $('exceptionList').innerHTML=direct?'<div class="empty">DNSMasq DNS is disabled in the detected direct Unbound path.</div>':
-      !pathsCurrent?'<div class="empty">No fresh, complete DNSMasq path snapshot. The configuration may contain unreadable or unsupported routing sources; install both updated files if the feed is older.</div>':
+      !pathsCurrent?'<div class="empty">No fresh DNSMasq upstream snapshot. An inspected source may be unreadable or unsupported; install both updated files if the feed is older.</div>':
       rows.length?Array.from(zones,([domain,rules])=>{
         const sources=new Set(rules.map(r=>r.source));
         const endpoints=rules.map(r=>`<code>${esc(r.upstream)}</code>${sources.size>1?`<div class="muted">${esc(r.source)}</div>`:''}`).join('');
@@ -1323,7 +1327,8 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
       '<div class="empty"><strong>No domain-scoped upstream rules</strong>No alternate upstream rules found in the inspected configuration.</div>';
     const standard=pathsCurrent&&!direct?Number(d.dnsmasqStandardRules||0):0;
     $('pathExceptionNote').textContent=(pathsCurrent&&!direct?
-      'Only matching domains use the listed upstreams. '+standard+' standard-upstream selection rule'+(standard===1?'':'s')+' (server=/domain/#) '+(standard===1?'is':'are')+' not counted as alternate upstreams. ': '')+
+      'Only matching domains use the listed upstreams. '+(standard?standard+' standard-upstream selection rule'+(standard===1?'':'s')+' in inspected files (server=/domain/#) '+(standard===1?'is':'are')+' not counted as alternate upstreams. ':'')+
+      (pathsLimited?'General configuration includes are not scanned; other routes may exist and default exclusivity is not verified. ':''): '')+
       'Configuration evidence only; client query routing is not traced.';
   }
   function openInspector(id){const d=state.snapshot,r=(d?.activeResolvers||[]).find(x=>x.id===id)||(d?.resolvers||[]).find(x=>x.id===id);if(!r)return;

@@ -6284,8 +6284,9 @@ _RGWebUI_() (
     elif _CheckAutomaticFailoverAuthorization_ >/dev/null 2>&1; then printf automatic
     else printf hold; fi
   }
-  # Dashboard only: inspect the active main configuration and the files it
-  # references. Never use this more permissive view to authorize WAN writes.
+  # Dashboard only: inspect the active main configuration and explicit
+  # servers-file sources. General config includes (including blocklists) are
+  # outside this inventory. Never use this view to authorize WAN writes.
   dnsmasq_path_file() {
     local file depth kind bytes lines line value domain destination address port
     file=$1;depth=$2;kind=$3
@@ -6332,7 +6333,7 @@ _RGWebUI_() (
           [ "$port" -le 65535 ] || return 1
           if [ "$port" -eq 0 ]; then RG_PATH_DISABLED=1; fi
           ;;
-        conf-file=*) dnsmasq_path_file "${line#*=}" "$((depth + 1))" config || return 1 ;;
+        conf-file=*|conf-dir=*|conf-script=*) RG_PATH_LIMITED=1 ;;
         servers-file=*) dnsmasq_path_file "${line#*=}" "$((depth + 1))" servers || return 1 ;;
         server=/*|local=/*)
           value=${line#*=/}
@@ -6375,13 +6376,13 @@ EOF_RG_DNSMASQ_PATH
   dnsmasq_paths() (
     RG_PATH_SEEN='';RG_PATH_FILES=0;RG_PATH_BYTES=0;RG_PATH_LINES=0
     RG_PATH_NO_RESOLV=0;RG_PATH_DISABLED=0;RG_PATH_DEFAULTS=0
-    RG_PATH_DEFAULT=unknown;RG_PATH_STANDARD=0
+    RG_PATH_DEFAULT=unknown;RG_PATH_STANDARD=0;RG_PATH_LIMITED=0
     dnsmasq_path_file "$1" 0 config || exit 1
     if [ "$RG_PATH_NO_RESOLV" -ne 1 ] || [ "$RG_PATH_DISABLED" -ne 0 ] ||
        [ "$RG_PATH_DEFAULTS" -ne 1 ]; then
       RG_PATH_DEFAULT=unknown
     fi
-    printf 'summary|%s|%s\n' "$RG_PATH_DEFAULT" "$RG_PATH_STANDARD"
+    printf 'summary|%s|%s|%s\n' "$RG_PATH_DEFAULT" "$RG_PATH_STANDARD" "$RG_PATH_LIMITED"
   )
 
 
@@ -6585,13 +6586,20 @@ EOF_UNBOUND
       strict_dot_verified=true
     fi
     # This snapshot is deliberately independent of the strict recovery gate.
-    # A failed or unsupported include must not look like zero exceptions.
-    paths_readable=false;paths_default=unknown;paths_standard=0;paths_info=''
+    # The inventory is limited to the main file and explicit upstream files.
+    # A skipped general include cannot prove exclusive default forwarding.
+    paths_readable=false;paths_default=unknown;paths_observed=unknown
+    paths_standard=0;paths_limited=false;paths_info=''
     if paths_info=$(dnsmasq_paths "${RG_WEBUI_DNSMASQ_MAIN:-$DNSMASQ_MAIN}"); then
       paths_readable=true
-      IFS='|' read -r paths_default paths_standard <<EOF_RG_PATH_SUMMARY
+      IFS='|' read -r paths_observed paths_standard paths_scope <<EOF_RG_PATH_SUMMARY
 $(printf '%s\n' "$paths_info" | sed -n 's/^summary|//p')
 EOF_RG_PATH_SUMMARY
+      if [ "$paths_scope" = 0 ]; then
+        paths_default=$paths_observed
+      else
+        paths_limited=true
+      fi
     else
       paths_info=''
     fi
@@ -6612,6 +6620,8 @@ EOF_RG_PATH_SUMMARY
       printf ',"unboundUpstream":';jsonq "$unbound_upstream"
       printf ',"dnsmasqPathsVersion":1,"exceptionsReadable":%s' "$paths_readable"
       printf ',"dnsmasqDisplayDefault":';jsonq "$paths_default"
+      printf ',"dnsmasqObservedDefault":';jsonq "$paths_observed"
+      printf ',"dnsmasqPathsLimited":%s' "$paths_limited"
       printf ',"dnsmasqStandardRules":%s' "$(number "$paths_standard")"
       printf ',"pendingTransaction":%s,"recoveryHold":%s,' \
         "$( [ -e "$RG_ROOT/state/pending-transaction" ] && printf true || printf false )" \
