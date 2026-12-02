@@ -21,7 +21,7 @@ set -u
 
 ## Set version for each Production Release ##
 readonly SCRIPT_VERSION=0.2.4
-readonly SCRIPT_VERSTAG="26120218"
+readonly SCRIPT_VERSTAG="26120219"
 readonly SCRIPT_NAME="ResolvGuard"
 # RESOLVGUARD WEBUI ASSET ResolvGuard.asp
 ## Set to "master" for Production Releases ##
@@ -1213,6 +1213,282 @@ _ManageDNSSECMonitor_() {
     *) _Fail_ 'Usage: dnssec-monitor [status|enable|disable|run]'; return 2 ;;
   esac
 }
+
+# DNSSEC policy evidence phase 2: an ON-DEMAND, READ-ONLY pool planner.
+# This never grants DNSSEC WAN-switch authority. It must not call the WAN
+# switching, policy approval, cron, service, or persistent state mutators.
+# Planning requires confirmed current-member failures and an independently
+# healthy backup; all other states fail closed with a descriptive HOLD.
+_DNSSECPlanCleanup_() {
+  if [ "${RG_DSP_CONFIG_HELD:-0}" = 1 ]; then
+    _ReleaseConfigLock_ >/dev/null 2>&1 || :
+  fi
+  if [ "${RG_DSP_LOCK_HELD:-0}" = 1 ]; then
+    _ReleaseNamedLock_ "$RUNTIME/dnssec-plan-lock" >/dev/null 2>&1 || :
+  fi
+  if [ -n "${RG_DSP_WORK:-}" ] && [ -d "$RG_DSP_WORK" ] &&
+     [ ! -L "$RG_DSP_WORK" ]; then
+    rm -rf "$RG_DSP_WORK"
+  fi
+}
+
+# Validate the COMPLETE evidence file, not selected convenient lines. Provider
+# ID order and every identity must match; active WAN must equal its enrolled
+# preferred identities, including IPv6 addresses and non-default TLS ports.
+# Fields: active-count|confirmed-failures|unconfirmed-failures|passes|unknowns
+_DNSSECPlanValidateEvidence_() {
+  local evidence providers live scope now
+  evidence="$1"; providers="$2"; live="$3"; scope="$4"; now="$5"
+  awk -F'|' -v scope="$scope" -v now="$now" '
+    FILENAME==ARGV[1] {
+      if (NF!=4 || $1 !~ /^[a-zA-Z][a-zA-Z0-9_-]*$/ || ids[$1]++) bad=1
+      provider[++n]=$1; ip[$1]=$2; tls[$1]=$3; port[$1]=$4
+      if ($1 ~ /^wan[0-9]+$/) {
+        k=$1; sub(/^wan/,"",k)
+        if (k+0!=++wan) bad=1
+      }
+      next
+    }
+    FILENAME==ARGV[2] {
+      if (NF!=5 || ++l>wan) bad=1
+      id="wan" l
+      if (tolower($1)!=tolower(ip[id]) || $2!=port[id] ||
+          tolower($3)!=tolower(tls[id])) bad=1
+      next
+    }
+    FILENAME==ARGV[3] {
+      if (FNR==1) {if ($0!="#scope=" scope) bad=1; next}
+      if (FNR==2) {
+        if ($0 !~ /^#observed_at=[0-9]+$/) bad=1
+        t=$0; sub(/^#observed_at=/,"",t)
+        if (length(t)>12 || t+0>now || now-t>1800 || now-t<0) bad=1
+        next
+      }
+      if (FNR==3) {
+        if ($0!="#mode=monitor-only; automatic DNSSEC switching DISABLED") bad=1
+        next
+      }
+      r++
+      if (FNR!=r+3 || NF!=9 || $1!=provider[r] ||
+          $2!=ip[$1] || $3!=tls[$1] || $4!=port[$1] ||
+          ($5!="PASS" && $5!="FAIL" && $5!="INCONCLUSIVE")) bad=1
+      if ($7!="PASS" && $7!="FAIL" && $7!="INCONCLUSIVE") bad=1
+      if ($8!="PASS" && $8!="FAIL" && $8!="INCONCLUSIVE") bad=1
+      if ($9!="PASS" && $9!="FAIL" && $9!="INCONCLUSIVE") bad=1
+      f=($7=="FAIL" || $8=="FAIL" || $9=="FAIL")
+      u=($7=="INCONCLUSIVE" || $8=="INCONCLUSIVE" || $9=="INCONCLUSIVE")
+      expected=(u ? "INCONCLUSIVE" : f ? "FAIL" : "PASS")
+      if ($5!=expected) bad=1
+      if (($5=="PASS" || $5=="INCONCLUSIVE") && $6!="NONE") bad=1
+      if ($5=="FAIL" && $6!="CONFIRMED" && $6!="UNCONFIRMED") bad=1
+      if ($1 ~ /^wan[0-9]+$/) {
+        if ($5=="PASS") passes++
+        else if ($5=="INCONCLUSIVE") unknowns++
+        else if ($6=="CONFIRMED") confirmed++
+        else unconfirmed++
+      }
+      next
+    }
+    END {
+      if (bad || !wan || l!=wan || r!=n) exit 1
+      printf "%s|%s|%s|%s|%s\n",wan,confirmed+0,unconfirmed+0,passes+0,unknowns+0
+    }
+  ' "$providers" "$live" "$evidence"
+}
+
+_DNSSECPlanGate_() {
+  [ -f "$DNSSEC_MONITOR_MARKER" ] && [ ! -L "$DNSSEC_MONITOR_MARKER" ] &&
+    [ "$(cat "$DNSSEC_MONITOR_MARKER" 2>/dev/null)" = monitor-only-v1 ] &&
+    [ -f "$SCHEDULE_MARKER" ] && [ ! -L "$SCHEDULE_MARKER" ] || {
+    _Say_ 'DNSSEC PLAN: HOLD_MONITOR_OFF (observer and ordinary scheduler must be enabled)'; return 1;
+  }
+  [ ! -e "$PENDING_TRANSACTION" ] && [ ! -L "$PENDING_TRANSACTION" ] &&
+    [ ! -e "$RECOVERY_HOLD" ] && [ ! -L "$RECOVERY_HOLD" ] &&
+    [ ! -e "$PREFERRED_SYNC" ] && [ ! -L "$PREFERRED_SYNC" ] || {
+    _Say_ 'DNSSEC PLAN: HOLD_RECOVERY_STATE'; return 1;
+  }
+  if _RecursiveUnboundProduction_; then
+    _Say_ 'DNSSEC PLAN: HOLD_RECURSIVE_UNBOUND (monitoring only)'; return 1
+  fi
+  if ! _CheckAutomaticFailoverAuthorization_ >/dev/null 2>&1; then
+    _Say_ 'DNSSEC PLAN: HOLD_POLICY_OR_FAILOVER_AUTHORIZATION'; return 1
+  fi
+  if _MaintenancePriorityPending_; then
+    _Say_ 'DNSSEC PLAN: HOLD_MAINTENANCE'; return 1
+  fi
+  return 0
+}
+
+_RunDNSSECPoolPlanner_() (
+  umask 077
+  local now epoch scope wan_snapshot snapshot_hash snapshot_new scope_new
+  local metrics total confirmed unconfirmed healthy unknown current id ip tls port extra
+  local candidate backups members label response good backup_count active_state
+  RG_DSP_CONFIG_HELD=0; RG_DSP_LOCK_HELD=0; RG_DSP_WORK=''
+  trap '_DNSSECPlanCleanup_' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  _Say_ 'DNSSEC Pool Planner (DRY RUN; NO WAN SWITCHING)'
+  [ -d "$RUNTIME" ] && [ ! -L "$RUNTIME" ] || {
+    _Say_ 'DNSSEC PLAN: HOLD_UNSAFE_RUNTIME'; return 0;
+  }
+  if ! _AcquireNamedLock_ "$RUNTIME/dnssec-plan-lock"; then
+    _Say_ 'DNSSEC PLAN: HOLD_CONCURRENT_PLANNER'; return 0
+  fi
+  RG_DSP_LOCK_HELD=1
+  _DNSSECPlanGate_ || return 0
+  [ -f "$DNSSEC_MONITOR_DATA" ] && [ ! -L "$DNSSEC_MONITOR_DATA" ] || {
+    _Say_ 'DNSSEC PLAN: HOLD_NO_SAFE_EVIDENCE'; return 0;
+  }
+  [ -f "$PREF_RULELIST" ] && [ ! -L "$PREF_RULELIST" ] &&
+    [ -f "$PREF_PROVIDERS" ] && [ ! -L "$PREF_PROVIDERS" ] || {
+    _Say_ 'DNSSEC PLAN: HOLD_UNSAFE_PREFERRED_SNAPSHOT'; return 0;
+  }
+  if ! _AcquireConfigLock_; then
+    _Say_ 'DNSSEC PLAN: HOLD_CONFIG_BUSY'; return 0
+  fi
+  RG_DSP_CONFIG_HELD=1
+  RG_DSP_WORK="$RUNTIME/dnssec-plan-$$"
+  [ ! -e "$RG_DSP_WORK" ] && [ ! -L "$RG_DSP_WORK" ] &&
+    mkdir "$RG_DSP_WORK" || {
+    _Say_ 'DNSSEC PLAN: HOLD_UNSAFE_TEMP_PATH'; return 0;
+  }
+  PROVIDERS="$RG_DSP_WORK/providers.tsv"
+  POOLS="$RG_DSP_WORK/pools.tsv"
+  _ValidatePreferredSnapshot_ >/dev/null 2>&1 &&
+    _PrepareProviders_ >/dev/null 2>&1 &&
+    _PrepareResolverPools_ >/dev/null 2>&1 || {
+    _Say_ 'DNSSEC PLAN: HOLD_INVALID_ENROLLMENT'; return 0;
+  }
+  current="$(_GetActiveWANPool_ 2>/dev/null || :)"
+  if [ "$current" != preferred ]; then
+    _Say_ 'DNSSEC PLAN: HOLD_NOT_ON_PREFERRED (this planner does not plan failback)'; return 0
+  fi
+  wan_snapshot="$(_ReadWANRulelist_)" || return 0
+  printf '%s\n' "$wan_snapshot" | _ParseDNSRulelist_ > "$RG_DSP_WORK/live.tsv" || {
+    _Say_ 'DNSSEC PLAN: HOLD_INVALID_LIVE_WAN'; return 0;
+  }
+  epoch="$(_GetMonitorPolicyEpoch_)" || {
+    _Say_ 'DNSSEC PLAN: HOLD_POLICY_EPOCH_UNAVAILABLE'; return 0;
+  }
+  scope="$( { printf '%s\n' "$epoch" "$wan_snapshot"; cat "$PROVIDERS"; } | _SHA256Digest_ )" || return 0
+  now="$(date -u +%s 2>/dev/null)" || return 0
+  case "$now:$scope" in *[!0-9a-f:]*|'') _Say_ 'DNSSEC PLAN: HOLD_INVALID_SCOPE_OR_TIME'; return 0 ;; esac
+  [ "${#scope}" -eq 64 ] || return 0
+  cp "$DNSSEC_MONITOR_DATA" "$RG_DSP_WORK/evidence.tsv" || return 0
+  snapshot_hash="$(_SHA256Digest_ "$RG_DSP_WORK/evidence.tsv")" || return 0
+  metrics="$(_DNSSECPlanValidateEvidence_ "$RG_DSP_WORK/evidence.tsv" "$PROVIDERS" "$RG_DSP_WORK/live.tsv" "$scope" "$now")" || {
+    _Say_ 'DNSSEC PLAN: HOLD_STALE_OR_INVALID_EVIDENCE'; return 0;
+  }
+  IFS='|' read -r total confirmed unconfirmed healthy unknown <<EOF_RG_PLAN_METRICS
+$metrics
+EOF_RG_PLAN_METRICS
+  _ReleaseConfigLock_ || return 0
+  RG_DSP_CONFIG_HELD=0
+  _Say_ "DNSSEC PLAN: active=$total confirmed=$confirmed unconfirmed=$unconfirmed pass=$healthy inconclusive=$unknown"
+  if [ "$confirmed" -eq 0 ]; then
+    _Say_ 'DNSSEC PLAN: NO_CONFIRMED_ACTIVE_FAILURE'; return 0
+  fi
+  if [ "$unknown" -gt 0 ] || [ "$unconfirmed" -gt 0 ]; then
+    _Say_ 'DNSSEC PLAN: HOLD_MIXED_OR_UNCONFIRMED'; return 0
+  fi
+  if [ "$healthy" -gt 0 ]; then
+    _Say_ 'DNSSEC PLAN: HOLD_HEALTHY_ACTIVE_SURVIVORS (no pool-wide switch)'; return 0
+  fi
+  _RequireProbeDependencies_ || { _Say_ 'DNSSEC PLAN: HOLD_PROBE_DEPENDENCIES'; return 0; }
+  # Re-confirm ALL affected live preferred endpoints now. Historical shadow
+  # evidence alone must never create even a positive dry-run recommendation.
+  # Any recovered or indeterminate current member vetoes pool-wide selection.
+  while IFS='|' read -r id ip tls port extra; do
+    case "$id" in wan[0-9]*) : ;; *) continue ;; esac
+    active_state=PASS
+    for label in signed rejected bypass; do
+      response="$RG_DSP_WORK/active-$id-$label.txt"
+      _EvaluateDNSSECProbe_ "$id" "$label" "$response" || {
+        active_state=INCONCLUSIVE; break;
+      }
+      case "$RG_DNSSEC_RESULT" in
+        INCONCLUSIVE) active_state=INCONCLUSIVE ;;
+        FAIL) [ "$active_state" = INCONCLUSIVE ] || active_state=FAIL ;;
+        PASS) : ;;
+        *) active_state=INCONCLUSIVE ;;
+      esac
+    done
+    if [ "$active_state" != FAIL ]; then
+      _Say_ "DNSSEC PLAN: HOLD_ACTIVE_RECHECK_${active_state} ($id; no pool-wide switch)"
+      return 0
+    fi
+  done < "$PROVIDERS"
+  backup_count=0
+  # Backup pools only; do not propose a wanpool made entirely of the
+  # DNSSEC-failing enrolled WAN endpoints.
+  backups="$RG_DSP_WORK/backups.tsv"
+  awk -F'|' '$1 ~ /^backup[0-9]+$/ {print $1}' "$POOLS" > "$backups" || return 0
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    backup_count=$((backup_count+1))
+    members="$RG_DSP_WORK/$candidate-members.tsv"
+    _GetPoolMembers_ "$candidate" > "$members" || continue
+    [ -s "$members" ] || continue
+    # Require two full *independent* ordinary-health runs. Any mismatch,
+    # transport problem, or no-response disqualifies this alternative.
+    if ! _ProbeResolverPool_ "$candidate" >/dev/null 2>&1 ||
+       ! _ProbeResolverPool_ "$candidate" >/dev/null 2>&1; then
+      _Say_ "DNSSEC PLAN: $candidate rejected (ordinary health did not pass twice)"
+      continue
+    fi
+    good=1
+    while IFS='|' read -r id ip tls port extra; do
+      [ -n "$id" ] || continue
+      for label in signed rejected bypass; do
+        response="$RG_DSP_WORK/$candidate-$id-$label.txt"
+        _EvaluateDNSSECProbe_ "$id" "$label" "$response" || { good=0; break; }
+        [ "$RG_DNSSEC_RESULT" = PASS ] || { good=0; break; }
+      done
+      [ "$good" -eq 1 ] || break
+    done < "$members"
+    if [ "$good" -ne 1 ]; then
+      _Say_ "DNSSEC PLAN: $candidate rejected (fresh DNSSEC proof not all PASS)"
+      continue
+    fi
+    # Long probe cycles can overlap policy changes, new scheduled evidence,
+    # authorization revocation or WAN switches. Re-evaluate all safety gates
+    # against the exact initial scope and evidence before reporting a plan.
+    if ! _AcquireConfigLock_; then
+      _Say_ 'DNSSEC PLAN: HOLD_CONFIG_CHANGED_DURING_PROBE'; return 0
+    fi
+    RG_DSP_CONFIG_HELD=1
+    # The original scope encodes epoch + WAN + inventory; reconstruct it
+    # exactly instead of relying on incidental command output formatting.
+    epoch="$(_GetMonitorPolicyEpoch_)" || return 0
+    [ "$(_ReadWANRulelist_)" = "$wan_snapshot" ] || {
+      _Say_ 'DNSSEC PLAN: HOLD_WAN_CHANGED_DURING_PROBE'; return 0;
+    }
+    scope_new="$( { printf '%s\n' "$epoch" "$wan_snapshot"; cat "$PROVIDERS"; } | _SHA256Digest_ )" || return 0
+    [ "$scope_new" = "$scope" ] &&
+      [ "$(_SHA256Digest_ "$DNSSEC_MONITOR_DATA" 2>/dev/null)" = "$snapshot_hash" ] &&
+      [ "$(_GetActiveWANPool_ 2>/dev/null || :)" = preferred ] &&
+      _DNSSECPlanGate_ >/dev/null 2>&1 || {
+      _Say_ 'DNSSEC PLAN: HOLD_SCOPE_OR_APPROVAL_CHANGED'; return 0;
+    }
+    now="$(date -u +%s 2>/dev/null)" || return 0
+    _DNSSECPlanValidateEvidence_ "$RG_DSP_WORK/evidence.tsv" "$PROVIDERS" "$RG_DSP_WORK/live.tsv" "$scope" "$now" >/dev/null || {
+      _Say_ 'DNSSEC PLAN: HOLD_EVIDENCE_EXPIRED'; return 0;
+    }
+    _ReleaseConfigLock_ || return 0
+    RG_DSP_CONFIG_HELD=0
+    _Say_ "DNSSEC PLAN: ADVISORY_SAFE_BACKUP=$candidate (ordinary=PASS+PASS, DNSSEC=ALL_PASS)"
+    _Say_ 'DNSSEC PLAN: NO WAN CHANGE. Separate switching authorization is not implemented.'
+    return 0
+  done < "$backups"
+  if [ "$backup_count" -eq 0 ]; then
+    _Say_ 'DNSSEC PLAN: HOLD_NO_CONFIGURED_BACKUP'
+  else
+    _Say_ 'DNSSEC PLAN: HOLD_NO_VERIFIED_SAFE_BACKUP'
+  fi
+  return 0
+)
 
 # Only DNS ANSWER SECTION resource records can satisfy health policies.
 # Other sections may contain valid records of the requested type, but they
@@ -9304,11 +9580,12 @@ case "${1:-menu}" in
   probe) _InspectDNS_ "${2:-}" "${3:-BOTH}" "${4:-all}" "${5:-summary}" ;;
   dnssec) _RunDNSSECDiagnostics_ "${2:-all}" ;;
   dnssec-monitor) _ManageDNSSECMonitor_ "${2:-status}" ;;
+  dnssec-plan) _RunDNSSECPoolPlanner_ ;;
   status) _ShowStatus_ ;;
   help|-h|--help)
     cat <<HELP
 ResolvGuard v$SCRIPT_VERSION (WAN DNS-over-TLS monitoring and failover)
-Usage: sh $ROOT/resolvguard.sh [install|menu|quick-setup|dependencies|configure|uninstall|discover|validate|enroll|pools|check|status|restore|probe <hostname-or-URL> [BOTH|TYPE] [provider-id|all] [summary|full]|dnssec [all|provider-id]|dnssec-monitor [status|enable|disable|run]|schedule [status|enable|disable|logs]|startup|webui [bootstrap|mount|unmount|publish|status]|policy [status|approve|revoke]|amtmupdate [check|status|update]|develop|stable]
+Usage: sh $ROOT/resolvguard.sh [install|menu|quick-setup|dependencies|configure|uninstall|discover|validate|enroll|pools|check|status|restore|probe <hostname-or-URL> [BOTH|TYPE] [provider-id|all] [summary|full]|dnssec [all|provider-id]|dnssec-monitor [status|enable|disable|run]|dnssec-plan|schedule [status|enable|disable|logs]|startup|webui [bootstrap|mount|unmount|publish|status]|policy [status|approve|revoke]|amtmupdate [check|status|update]|develop|stable]
 
 No arguments: if installation is needed, install and offer Quick Setup once; otherwise open the SSH menu. An incomplete setup remains selectable from the menu. e or exit leaves the current menu.
 install verifies prerequisites (including optional bind-dig installation), initializes missing config, and publishes the main script only after preparation succeeds.
@@ -9322,6 +9599,7 @@ Probes use short-lived local authenticated DoT resolvers.
 Monitored hostnames are NEVER forwarded through separate DNS routes.
 dnssec performs three on-demand read-only DNSSEC checks against each selected authenticated DoT resolver.
 dnssec-monitor is OFF by default; enable opt-in monitoring every 15 minutes using the existing schedule. It records RAM-only authenticated DoT DNSSEC evidence and never authorizes WAN changes. Status, disable, and run are supported.
+dnssec-plan performs an on-demand, read-only pool evaluation. It requires current scoped DNSSEC evidence, checks healthy survivors, and independently verifies a backup before printing an advisory. It does not switch WAN DNS.
 probe is a read-only DNS response inspector. Main Menu IN option can save selected successful observations as policy checks with explicit confirmation.
 Install and first run initialize missing config/settings.conf, config/checks.tsv and config/extra-providers.tsv without overwriting existing files.
 Quick Setup checks for Entware bind-dig and offers to install it with permission if missing. A separate onboarding completion record is written only after successful setup (including Monitoring Only or deliberately inactive operation). Run dependencies to check/install dig separately.
