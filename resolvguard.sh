@@ -6300,11 +6300,16 @@ _RGWebUI_() (
     [ "$RG_PATH_FILES" -le 32 ] && [ "$RG_PATH_BYTES" -le 67108864 ] || return 1
 
     # Filter large ad-block lists in one pass. A #port or /# is not a comment.
-    lines=$(LC_ALL=C awk '
+    lines=$(LC_ALL=C awk -v kind="$kind" '
       /^[[:space:]]*#/ || /^[[:space:]]*$/ {next}
       {
         sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]+$/, "")
         sub(/[[:space:]]*=[[:space:]]*/, "=")
+        # Named local-only zones do not forward queries. Skip them before
+        # the routing record limit (Diversion can supply thousands of them).
+        # Keep ambiguous scopes and unsupported servers-file syntax for validation.
+        if ($0 ~ /^(local|server)=\/[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*[.]?\/$/ &&
+            (kind == "config" || $0 ~ /^server=/)) next
         if ($0 ~ /^(server|local|rev-server|servers-file|resolv-file|conf-file|conf-dir|conf-script|port|no-resolv|enable-dbus|enable-ubus)(=|$)/) {
           if (++count > 4096) exit 1
           print
