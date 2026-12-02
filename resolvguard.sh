@@ -6244,7 +6244,6 @@ _RGWebUI_() (
   RG_MENU=${RG_WEBUI_MENU:-/www/require/modules/menuTree.js}
   RG_MENU_TMP=${RG_WEBUI_MENU_TMP:-/tmp/menuTree.js}
   RG_LOCK=${RG_WEBUI_LOCK:-/tmp/addonwebui.lock}
-  RG_SERVERS=${RG_WEBUI_SERVERS:-/tmp/resolv.dnsmasq}
   RG_DATA="$RG_RUNTIME/webui"
   RG_ASSETS="$RG_ROOT"
   RG_TITLE=ResolvGuard
@@ -6285,24 +6284,100 @@ _RGWebUI_() (
     elif _CheckAutomaticFailoverAuthorization_ >/dev/null 2>&1; then printf automatic
     else printf hold; fi
   }
-  # Derive exactly the domain-scoped exception type already disclosed by installer.
-  # Unrecognized resolver formats are not labelled as verified bypass rules.
-  exceptions() {
-    [ -f "$RG_SERVERS" ] && [ ! -L "$RG_SERVERS" ] || return 0
-    LC_ALL=C awk '
-      /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+  # Dashboard only: inspect the active main configuration and the files it
+  # references. Never use this more permissive view to authorize WAN writes.
+  dnsmasq_path_file() {
+    local file depth kind bytes lines line value domain destination address port
+    file=$1;depth=$2;kind=$3
+    case "$file" in /*) : ;; *) return 1 ;; esac
+    case "$file" in *..*|*[!A-Za-z0-9_./-]*) return 1 ;; esac
+    [ "$depth" -le 8 ] && [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+    case "|$RG_PATH_SEEN|" in *"|$file|"*) return 1 ;; esac
+    RG_PATH_SEEN="$RG_PATH_SEEN|$file"
+    RG_PATH_FILES=$((RG_PATH_FILES + 1))
+    bytes=$(wc -c < "$file") || return 1
+    RG_PATH_BYTES=$((RG_PATH_BYTES + bytes))
+    [ "$RG_PATH_FILES" -le 32 ] && [ "$RG_PATH_BYTES" -le 67108864 ] || return 1
+
+    # Filter large ad-block lists in one pass. A #port or /# is not a comment.
+    lines=$(LC_ALL=C awk '
+      /^[[:space:]]*#/ || /^[[:space:]]*$/ {next}
       {
-        line=$0; sub(/^[[:space:]]+/,"",line); sub(/[[:space:]]+$/, "",line)
-        sub(/[[:space:]]+#.*$/, "",line); sub(/[[:space:]]+$/, "",line)
-        if (substr(line,1,8)!="server=/") next
-        item=substr(line,9); idx=index(item,"/"); if(idx<2)next
-        d=substr(item,1,idx-1); ip=substr(item,idx+1)
-        sub(/[.]$/, "", d)
-        if (d !~ /^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$/ || d ~ /[.][.]/ || ip=="" || index(ip,"/") || ip !~ /^[0-9a-fA-F:.]+$/) next
-        print d"|"ip
+        sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]+$/, "")
+        sub(/[[:space:]]*=[[:space:]]*/, "=")
+        if ($0 ~ /^(server|local|rev-server|servers-file|resolv-file|conf-file|conf-dir|conf-script|port|no-resolv|enable-dbus|enable-ubus)(=|$)/) {
+          if (++count > 4096) exit 1
+          print
+        }
       }
-    ' "$RG_SERVERS"
+    ' "$file") || return 1
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      RG_PATH_LINES=$((RG_PATH_LINES + 1))
+      [ "$RG_PATH_LINES" -le 4096 ] || return 1
+      case "$kind:$line" in
+        servers:server=*|servers:rev-server=*) : ;;
+        servers:*) return 1 ;; # servers-file is not a general config include
+      esac
+      case "$line" in
+        no-resolv) RG_PATH_NO_RESOLV=1 ;;
+        port=*)
+          port=${line#*=}
+          case "$port" in ''|*[!0-9]*) return 1 ;; esac
+          [ "$port" -le 65535 ] || return 1
+          if [ "$port" -eq 0 ]; then RG_PATH_DISABLED=1; fi
+          ;;
+        conf-file=*) dnsmasq_path_file "${line#*=}" "$((depth + 1))" config || return 1 ;;
+        servers-file=*) dnsmasq_path_file "${line#*=}" "$((depth + 1))" servers || return 1 ;;
+        server=/*|local=/*)
+          value=${line#*=/}
+          domain=${value%%/*};destination=${value#*/}
+          # Accept simple named scopes. Root, wildcard, unqualified-name,
+          # multi-domain and other ambiguous forms remain unverified.
+          [ "$value" != "$destination" ] || return 1
+          domain=${domain%.}
+          _IsValidDomain_ "$domain" || return 1
+          case "$destination" in
+            '') continue ;; # local-only zone, not a forwarding destination
+            '#') RG_PATH_STANDARD=$((RG_PATH_STANDARD + 1)); continue ;;
+          esac
+          case "$destination" in */*|*@*) return 1 ;; esac
+          address=${destination%%#*}
+          if [ "$address" != "$destination" ]; then
+            port=${destination#*#}
+            case "$port" in ''|*[!0-9]*) return 1 ;; esac
+            [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+          fi
+          _IsValidIP_ "$address" || return 1
+          printf 'rule|%s|%s|%s\n' "$domain" "$destination" "$file"
+          ;;
+        server=*)
+          RG_PATH_DEFAULTS=$((RG_PATH_DEFAULTS + 1))
+          case "$line" in
+            server=127.0.0.1#53535) RG_PATH_DEFAULT=unbound ;;
+            server=127.0.1.1|server=127.0.1.1#53) RG_PATH_DEFAULT=stubby ;;
+            *) RG_PATH_DEFAULT=unknown ;;
+          esac
+          ;;
+        # Do not claim exclusive routing for sources we do not interpret.
+        *) return 1 ;;
+      esac
+    done <<EOF_RG_DNSMASQ_PATH
+$lines
+EOF_RG_DNSMASQ_PATH
+    return 0
   }
+  dnsmasq_paths() (
+    RG_PATH_SEEN='';RG_PATH_FILES=0;RG_PATH_BYTES=0;RG_PATH_LINES=0
+    RG_PATH_NO_RESOLV=0;RG_PATH_DISABLED=0;RG_PATH_DEFAULTS=0
+    RG_PATH_DEFAULT=unknown;RG_PATH_STANDARD=0
+    dnsmasq_path_file "$1" 0 config || exit 1
+    if [ "$RG_PATH_NO_RESOLV" -ne 1 ] || [ "$RG_PATH_DISABLED" -ne 0 ] ||
+       [ "$RG_PATH_DEFAULTS" -ne 1 ]; then
+      RG_PATH_DEFAULT=unknown
+    fi
+    printf 'summary|%s|%s\n' "$RG_PATH_DEFAULT" "$RG_PATH_STANDARD"
+  )
 
 
   # Import only the completed cron cycle. No probing and no read of current pending
@@ -6504,6 +6579,17 @@ EOF_UNBOUND
     if _IsStrictProductionDoT_ >/dev/null 2>&1; then
       strict_dot_verified=true
     fi
+    # This snapshot is deliberately independent of the strict recovery gate.
+    # A failed or unsupported include must not look like zero exceptions.
+    paths_readable=false;paths_default=unknown;paths_standard=0;paths_info=''
+    if paths_info=$(dnsmasq_paths "${RG_WEBUI_DNSMASQ_MAIN:-$DNSMASQ_MAIN}"); then
+      paths_readable=true
+      IFS='|' read -r paths_default paths_standard <<EOF_RG_PATH_SUMMARY
+$(printf '%s\n' "$paths_info" | sed -n 's/^summary|//p')
+EOF_RG_PATH_SUMMARY
+    else
+      paths_info=''
+    fi
     # JSON is computed in volatile files and atomically published to the WebUI.
     tmp="$RG_DATA/status-$$.tmp"
     (
@@ -6519,7 +6605,9 @@ EOF_UNBOUND
       printf ',"unboundPort":';jsonq "$unbound_port"
       printf ',"unboundRoute":';jsonq "$unbound_route"
       printf ',"unboundUpstream":';jsonq "$unbound_upstream"
-      printf ',"exceptionsReadable":%s' "$( [ -f "$RG_SERVERS" ] && [ ! -L "$RG_SERVERS" ] && printf true || printf false )"
+      printf ',"dnsmasqPathsVersion":1,"exceptionsReadable":%s' "$paths_readable"
+      printf ',"dnsmasqDisplayDefault":';jsonq "$paths_default"
+      printf ',"dnsmasqStandardRules":%s' "$(number "$paths_standard")"
       printf ',"pendingTransaction":%s,"recoveryHold":%s,' \
         "$( [ -e "$RG_ROOT/state/pending-transaction" ] && printf true || printf false )" \
         "$( [ -e "$RG_ROOT/state/recovery-attention" ] && printf true || printf false )"
@@ -6580,8 +6668,10 @@ EOF_UNBOUND
       done < "$active_members"
       printf '],"exceptions":['
       sep=''
-      exceptions | while IFS='|' read -r domain upstream; do
-        printf '%s{"domain":' "$sep";jsonq "$domain";printf ',"upstream":';jsonq "$upstream";printf '}'
+      printf '%s\n' "$paths_info" | while IFS='|' read -r kind domain upstream source; do
+        [ "$kind" = rule ] || continue
+        printf '%s{"domain":' "$sep";jsonq "$domain";printf ',"upstream":';jsonq "$upstream"
+        printf ',"source":';jsonq "$source";printf '}'
         sep=,
       done
       printf '],"events":['

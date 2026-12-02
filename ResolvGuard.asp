@@ -273,11 +273,36 @@ function rgDashboardLoaded() {
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 .path-node-verified{border-color:#326d5b;background:#17302e}.path-node-unverified{border-color:#6b5540}.path-node-backup{border-color:#94515a;background:#31272d}.path-node-filtered{border-color:#906d48;background:#302a26}.path-verification{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;padding:0 20px 20px}.path-check{background:#152832;border:1px solid #2d454e;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:4px}.path-check-label{font-size:11px;color:#a9c5c7;font-weight:750}.path-check strong{font-size:13px}.path-check small{font-size:10px;color:#819fa7}@media(max-width:760px){.path-verification{grid-template-columns:1fr}}
 
+/* DNS exceptions are a stacked card, not three adjacent columns. */
+.path-exceptions { display:block; }
+.path-exceptions .exception strong, .path-exceptions .exception .muted { overflow-wrap:anywhere; }
+.path-exceptions .exception code { display:block; margin-bottom:4px; }
+.path-exceptions .warn-pill { justify-self:start; }
+
 /* Keep every visible DNS hop in one row; Unbound adds a fifth node. */
 .path-flow { display:flex; }
 .path-flow .path-node { flex:1; min-width:0; }
 .path-flow .flow-arrow { flex:0 0 auto; }
 @media(max-width:760px) { .path-flow { flex-direction:column; } .path-flow .path-node { width:100%; } }
+
+/* Preserve the linear layout unless the current snapshot has scoped upstreams. */
+.path-lanes, .path-default-lane { display:contents; }
+.path-flow.path-branched { flex-direction:column; align-items:stretch; gap:5px; }
+.path-branched .path-node { width:100%; flex:none; overflow-wrap:anywhere; }
+.path-branched .flow-arrow { transform:rotate(90deg); text-align:center; }
+.path-branched .path-lanes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; align-items:start; }
+.path-branched .path-default-lane, .path-scoped-lane { display:flex; flex-direction:column; gap:5px; min-width:0; }
+.path-branched #pathDnsmasqArrow { display:none; }
+.path-lane-label { color:var(--green); text-align:center; font-size:12px; font-weight:750; margin:3px 0 5px; }
+.path-scoped-lane .path-lane-label, .path-scoped-lane .flow-arrow, .path-scoped-lane svg { color:var(--blue); }
+.path-scoped-lane .path-node { border-color:#365667; }
+.path-fork { position:relative; height:25px; width:100%; }
+.path-fork:before { content:""; position:absolute; left:50%; top:0; height:12px; border-left:1px solid var(--sub); }
+.path-fork:after { content:""; position:absolute; top:12px; bottom:0; left:calc(25% - 3px); right:calc(25% - 3px); border:1px solid var(--sub); border-bottom:0; border-radius:5px 5px 0 0; }
+.path-scoped-endpoints { display:grid; gap:3px; width:100%; overflow-wrap:anywhere; }
+.path-scoped-endpoints code { font-size:11px; }
+@media(max-width:420px) { .path-branched { padding-left:12px; padding-right:12px; } .path-branched .path-lanes { gap:8px; } .path-branched .path-node { padding:12px 5px; } }
+
 
 /* Consistent event severity in both Recent Activity and full History.
    Keep the text legible: a narrow accent and a quiet tinted row, not solid fill. */
@@ -576,22 +601,40 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
   </section>
 
   <section id="paths" class="tab">
-    <div class="section-head" style="margin-top:0"><h3>Production DNS path</h3><span class="small-pill" id="pathPoolBadge">Pool: unknown</span></div>
+    <div class="section-head" style="margin-top:0"><h3 id="pathSectionTitle">Production DNS path</h3><span class="small-pill" id="pathPoolBadge">Pool: unknown</span></div>
     <div class="card">
       <div class="card-head"><div><div class="card-title" id="pathRouteTitle">LAN → DNSMasq → Stubby → DoT upstream</div><div class="card-sub" id="pathRouteDescription">Configured forwarding route · selected WAN pool</div></div><span class="tag" id="pathFeedBadge">Loading</span></div>
-      <div class="path-flow">
+      <div class="path-flow" id="pathFlow">
         <div class="path-node"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 22h8m-4-4v4"/></svg><strong>LAN query</strong><small>To router DNS</small></div><div class="flow-arrow" id="pathLanArrow">→</div>
-        <div class="path-node" id="pathDnsmasqNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="2" width="18" height="8" rx="2"/><rect x="3" y="14" width="18" height="8" rx="2"/><path d="M7 6h.01M7 18h.01"/></svg><strong>DNSMasq</strong><small id="pathDnsmasqDetail">Checking default route</small></div><div class="flow-arrow" id="pathDnsmasqArrow">→</div>
-        <div class="path-node hidden" id="pathUnboundNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4zM8 9h8M8 13h8"/></svg><strong>Unbound</strong><small id="pathUnboundDetail">Configuration unknown</small></div><div class="flow-arrow hidden" id="pathUnboundArrow">→</div>
-        <div class="path-node" id="pathStubbyNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5l-8-3Z"/><path d="M9 12l2 2 4-4"/></svg><strong>Stubby</strong><small id="pathStubbyDetail">Checking Strict DoT</small></div><div class="flow-arrow" id="pathStubbyArrow">→</div>
-        <div class="path-node" id="pathWanNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-4 5-4 13 0 18M12 3c4 5 4 13 0 18"/></svg><strong id="pathWanName">WAN pool</strong><small id="pathWanDetail">Membership unknown</small></div>
+        <div class="path-node" id="pathDnsmasqNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="2" width="18" height="8" rx="2"/><rect x="3" y="14" width="18" height="8" rx="2"/><path d="M7 6h.01M7 18h.01"/></svg><strong>DNSMasq</strong><small id="pathDnsmasqDetail">Checking default route</small><small class="hidden" id="pathScopedSummary"></small></div>
+        <div class="path-fork hidden" id="pathFork" aria-hidden="true"></div>
+        <div class="path-lanes">
+          <div class="path-default-lane">
+            <div class="path-lane-label hidden" id="pathDefaultLabel">Default DNS</div>
+            <div class="flow-arrow" id="pathDnsmasqArrow">→</div>
+            <div class="path-node hidden" id="pathUnboundNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4zM8 9h8M8 13h8"/></svg><strong>Unbound</strong><small id="pathUnboundDetail">Configuration unknown</small></div><div class="flow-arrow hidden" id="pathUnboundArrow">→</div>
+            <div class="path-node" id="pathStubbyNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5l-8-3Z"/><path d="M9 12l2 2 4-4"/></svg><strong>Stubby</strong><small id="pathStubbyDetail">Checking Strict DoT</small></div><div class="flow-arrow" id="pathStubbyArrow">→</div>
+            <div class="path-node" id="pathWanNode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-4 5-4 13 0 18M12 3c4 5 4 13 0 18"/></svg><strong id="pathWanName">WAN pool</strong><small id="pathWanDetail">Membership unknown</small></div>
+          </div>
+          <div class="path-scoped-lane hidden" id="pathScopedLane">
+            <div class="path-lane-label">Scoped DNS</div>
+            <div class="path-node"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v8m0 0h12m-12 0v8m12-12 4 4-4 4"/></svg><strong>Conditional forwarding</strong><small id="pathScopedZones"></small><small>Only matching domain queries</small></div>
+            <div class="flow-arrow" aria-hidden="true">→</div>
+            <div class="path-node"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="2" width="18" height="8" rx="2"/><rect x="3" y="14" width="18" height="8" rx="2"/><path d="M7 6h.01M7 18h.01"/></svg><strong>Scoped upstreams</strong><div class="path-scoped-endpoints" id="pathScopedEndpoints"></div><small>Configured destinations · not probed</small></div>
+          </div>
+        </div>
       </div>
       <div class="path-verification" id="pathVerification" aria-live="polite"></div>
       <div class="card-pad hidden" id="unboundPathNotice" style="padding-top:0" role="status"><div class="note">WAN failover is disabled in recursive mode. To use ResolvGuard's monitored DoT path, select Unbound Manager's <strong>Integrate with Stubby</strong> option.</div></div>
-      <div class="card-pad" style="padding-top:0"><div class="note">These checks verify configuration, not actual LAN query traffic.</div></div>
+      <div class="card-pad hidden" id="pathSafetyNotice" style="padding-top:0" role="status"><div class="note amber-note">The default route is configured, but the separate strict LAN forwarding readiness check is not passing. This display does not authorize WAN failover.</div></div>
+      <div class="card-pad" style="padding-top:0"><div class="note">These checks describe configuration, not actual LAN query traffic. Scoped forwarding rules may use a different upstream.</div></div>
     </div>
     <div class="section-head"><h3>Domain-scoped exceptions</h3><span class="small-pill" id="pathExceptionCount">Checking…</span></div>
-    <div class="card"><div class="card-head"><div><div class="card-title" id="pathExceptionTitle">DNSMasq routes that bypass Stubby</div><div class="card-sub">Read-only <code>/tmp/resolv.dnsmasq</code> · <code>server=/domain/IP</code></div></div><div id="exceptionList"></div><div class="card-pad" style="padding-top:9px"><p class="desc" id="pathExceptionNote">Only matching domains use the listed direct upstream. Other names follow the default route, if configured. These rules do not reveal actual client query activity.</p></div></div>
+    <div class="card path-exceptions">
+      <div class="card-head"><div><div class="card-title" id="pathExceptionTitle">DNSMasq conditional forwarding</div><div class="card-sub" id="pathExceptionSource">Active primary DNSMasq configuration and referenced files</div></div></div>
+      <div id="exceptionList"></div>
+      <div class="card-pad" style="padding-top:9px"><p class="desc" id="pathExceptionNote"></p></div>
+    </div>
   </section>
   <section id="backups" class="tab">
     <div class="section-head" style="margin-top:0"><h3>Backup &amp; Alternate Resolvers</h3><span class="hint">ResolvGuard-managed encrypted DNS backups</span></div>
@@ -1182,7 +1225,9 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     const verified=fresh&&d?.activePoolVerified===true;
     const active=verified&&Array.isArray(d.activeResolvers)?d.activeResolvers:[];
     const ub=fresh&&d?.unboundDetected===true;
-    const route=ub?String(d.unboundRoute||'none'):'none';
+    const pathsCurrent=fresh&&d?.dnsmasqPathsVersion===1&&d.exceptionsReadable===true;
+    const defaultRoute=pathsCurrent?d.dnsmasqDisplayDefault:'unknown';
+    const route=ub?(defaultRoute==='unbound'?'dnsmasq':String(d.unboundRoute||'none')):'none';
     const viaUnbound=route==='dnsmasq'||route==='direct';
     const upstream=viaUnbound?String(d.unboundUpstream||'unknown'):'none';
     $('unboundPathNotice').classList.toggle('hidden',!(viaUnbound&&upstream==='recursive'));
@@ -1191,10 +1236,11 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     const ubRunning=ub&&d.unboundRunning===true;
     const ubPort=String(d?.unboundPort||'unknown');
     const stubbyVerified=fresh&&d?.strictDoTVerified===true;
-    const dnsmasqConfigured=fresh&&d?.dnsmasqDefaultVerified===true;
-    // Separate the read-only DNSMasq -> Unbound configuration check from the
-    // stricter WAN-switching readiness gate (which rejects recursive Unbound).
-    const unboundDnsmasqConfigured=fresh&&d?.dnsmasqUnboundConfigured===true;
+    // The read-only path inventory never supplies WAN-switching authorization.
+    const dnsmasqConfigured=defaultRoute==='stubby';
+    const unboundDnsmasqConfigured=defaultRoute==='unbound';
+    $('pathSafetyNotice').classList.toggle('hidden',!(fresh&&upstream!=='recursive'&&
+      (dnsmasqConfigured||unboundDnsmasqConfigured)&&d.dnsmasqDefaultVerified!==true));
     const wanVerified=verified&&viaStubby;
     const checks=[];
     if(viaUnbound){
@@ -1205,9 +1251,9 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
       checks.push({title:'Unbound upstream',state:upstream==='stubby'?'Stubby forwarding':upstream==='recursive'?'Recursive mode':upstream==='other'?'Other forwarder':'Unknown',ok:upstream==='stubby'||upstream==='recursive',
         detail:upstream==='stubby'?'Root forward-zone → 127.0.1.1:53':upstream==='recursive'?'No root forward-zone found':upstream==='other'?'Not the managed Stubby default':'Configuration not established'});
       if(viaStubby) checks.push({title:'Strict DoT / WAN',state:stubbyVerified&&wanVerified?'Configured':'Not verified',ok:stubbyVerified&&wanVerified,
-        detail:stubbyVerified&&wanVerified?'Stubby TLS · '+active.length+' WAN member(s)':'WAN/Stubby configuration not fully verified'});
+        detail:stubbyVerified&&wanVerified?'Default path · Stubby TLS · '+active.length+' WAN member(s)':'WAN/Stubby configuration not fully verified'});
     }else{
-      checks.push({title:'DNSMasq default',state:fresh&&d?.dnsmasqDefaultVerified===true?'Verified':'Not verified',ok:fresh&&d?.dnsmasqDefaultVerified===true,detail:'127.0.1.1 · active DNSMasq servers-file'});
+      checks.push({title:'DNSMasq default',state:dnsmasqConfigured?'Configured':'Not verified',ok:dnsmasqConfigured,detail:dnsmasqConfigured?'Exclusive default: 127.0.1.1:53 · LAN traffic not traced':'Default upstream not established from the configuration snapshot'});
       checks.push({title:'Stubby Strict DoT',state:stubbyVerified?'Verified':'Not verified',ok:stubbyVerified,detail:'Authenticated TLS configuration'});
       checks.push({title:'WAN pool membership',state:verified?'Verified':'Not verified',ok:verified,detail:'Live WAN rulelist matches '+pool});
       if(ub)checks.push({title:'Unbound',state:ubRunning?'Running':'Not running',ok:ubRunning,detail:'Not identified in active DNSMasq path'});
@@ -1221,11 +1267,11 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     (viaStubby?show:hide)('pathStubbyNode');
     (viaStubby?show:hide)('pathStubbyArrow');
     const finalName=viaStubby?(pool==='unknown'?'WAN pool':pool):upstream==='recursive'?'Recursive DNS':'Upstream DNS';
-    $('pathRouteTitle').textContent=viaUnbound?'LAN → '+(direct?'Unbound':'DNSMasq → Unbound')+(viaStubby?' → Stubby → DoT upstream':upstream==='recursive'?' → Recursive DNS':' → upstream DNS'):ub&&d?.dnsmasqDefaultVerified!==true?'LAN route unverified · Unbound detected':'LAN → DNSMasq → Stubby → DoT upstream';
-    $('pathRouteDescription').textContent=viaUnbound?'Unbound configuration detected · LAN traffic not traced':'Configured forwarding route · selected WAN pool';
+    $('pathRouteTitle').textContent=viaUnbound?'LAN → '+(direct?'Unbound':'DNSMasq → Unbound')+(viaStubby?' → Stubby → DoT upstream':upstream==='recursive'?' → Recursive DNS':' → upstream DNS'):!dnsmasqConfigured?'LAN default route not verified':'LAN → DNSMasq → Stubby → DoT upstream';
+    $('pathRouteDescription').textContent=viaUnbound?'Unbound configuration detected · LAN traffic not traced':dnsmasqConfigured?'Configured default forwarding · LAN traffic not traced':'Default route not established · LAN traffic not traced';
     $('pathPoolBadge').textContent=viaUnbound&&!viaStubby?'Unbound path':'Pool: '+pool;
     $('pathFeedBadge').textContent=!d?'Feed unavailable':fresh?'Current snapshot':'Stale snapshot';
-    $('pathDnsmasqDetail').textContent=viaUnbound?direct?'DNSMasq DNS bypassed':unboundDnsmasqConfigured?'Configured Unbound forwarding':'Unbound forwarding route detected; not fully verified':checks[0].ok?'Default route verified':'Not verified';
+    $('pathDnsmasqDetail').textContent=viaUnbound?direct?'DNSMasq DNS bypassed':unboundDnsmasqConfigured?'Exclusive default: Unbound':'Unbound forwarding route detected; not fully verified':checks[0].ok?'Exclusive default: Stubby':'Not verified';
     $('pathUnboundDetail').textContent=ubRunning?'Process running · port '+ubPort:'Process not running';
     $('pathStubbyDetail').textContent=stubbyVerified?'Strict DoT configured':'Not verified';
     $('pathWanName').textContent=finalName;
@@ -1237,13 +1283,48 @@ body.rg-embedded .ecg { flex:1 1 0; width:auto; min-width:0; height:35px; }
     $('pathWanNode').classList.toggle('path-node-backup',wanVerified&&/^(backup|wanpool)[0-9]+$/.test(pool));
     $('pathWanNode').classList.toggle('path-node-filtered',wanVerified&&/^filtered[12]$/.test(pool));
     $('pathVerification').innerHTML=checks.map(c=>`<div class="path-check"><span class="path-check-label">${esc(c.title)}</span><strong class="${c.ok?'green':'amber'}">${esc(c.state)}</strong><small>${esc(c.detail)}</small></div>`).join('');
-    $('pathExceptionTitle').textContent=viaUnbound?'DNSMasq domain-scoped upstream rules':'DNSMasq routes that bypass Stubby';
-    $('pathExceptionNote').textContent=viaUnbound?'These rules are from the firmware DNSMasq servers file; it may not be active in Unbound mode. They do not prove client query routing.':'Only matching domains use the listed direct upstream. Other names follow the default route, if configured. These rules do not reveal actual client query activity.';
-    const rows=fresh?(d.exceptions||[]):[];
-    $('pathExceptionCount').textContent=!fresh||!d.exceptionsReadable?'Unknown':rows.length+' scoped rule'+(rows.length===1?'':'s');
-    $('exceptionList').innerHTML=!fresh||!d.exceptionsReadable?'<div class="empty">No fresh, readable DNSMasq snapshot; exception status cannot be verified.</div>':
-      rows.length?rows.map(r=>`<div class="exception"><div><div class="muted">Matching domain</div><strong>${esc(r.domain)}</strong><div class="muted">Domain and matching subdomains</div></div><div><div class="muted">Configured upstream · DNSMasq rule</div><code>${esc(r.upstream)}</code><div class="muted">${viaUnbound?'Active use not verified':'Outside the default Stubby route'}</div></div><span class="warn-pill">Scoped rule</span></div>`).join(''):
-      '<div class="empty"><strong>No domain-scoped upstream rules</strong>No matching rules found in the readable DNSMasq file.</div>';
+    const rows=pathsCurrent&&!direct&&Array.isArray(d.exceptions)?d.exceptions:[];
+    // Group matching domains, but retain each configured endpoint and source.
+    const zones=new Map();
+    rows.forEach(r=>{
+      const domain=String(r.domain).toLowerCase();
+      if(!zones.has(domain))zones.set(domain,[]);
+      zones.get(domain).push(r);
+    });
+    // Draw the split from the same current inventory used by the detail list.
+    const branched=zones.size>0;
+    $('pathFlow').classList.toggle('path-branched',branched);
+    ['pathFork','pathDefaultLabel','pathScopedLane','pathScopedSummary'].forEach(id=>$(id).classList.toggle('hidden',!branched));
+    $('pathSectionTitle').textContent=branched?'Production DNS path · default & scoped':'Production DNS path · default route';
+    const zoneCount=zones.size+' DNS zone'+(zones.size===1?'':'s');
+    const ruleCount=rows.length+' forwarding rule'+(rows.length===1?'':'s');
+    $('pathScopedSummary').textContent=branched?zoneCount+' · '+ruleCount:'';
+    $('pathScopedZones').textContent=branched?zoneCount:'';
+    $('pathDefaultLabel').textContent=(dnsmasqConfigured||unboundDnsmasqConfigured)?'Default DNS':'Default DNS · not verified';
+    const scopedEndpoints=Array.from(new Set(rows.map(r=>String(r.upstream))));
+    $('pathScopedEndpoints').innerHTML=scopedEndpoints.slice(0,6).map(endpoint=>`<code>${esc(endpoint)}</code>`).join('')+
+      (scopedEndpoints.length>6?`<small>+ ${scopedEndpoints.length-6} more · see exceptions below</small>`:'');
+    if(branched){
+      $('pathRouteTitle').textContent='LAN → DNSMasq · default and scoped forwarding';
+      $('pathRouteDescription').textContent='Configured paths · LAN traffic not traced';
+    }
+    $('pathExceptionTitle').textContent='DNSMasq conditional forwarding';
+    $('pathExceptionSource').textContent='Primary DNSMasq configuration and referenced files · read-only';
+    $('pathExceptionCount').textContent=direct?'Not applicable':!pathsCurrent?'Unknown':
+      rows.length+' rule'+(rows.length===1?'':'s')+' · '+zones.size+' zone'+(zones.size===1?'':'s');
+    $('exceptionList').innerHTML=direct?'<div class="empty">DNSMasq DNS is disabled in the detected direct Unbound path.</div>':
+      !pathsCurrent?'<div class="empty">No fresh, complete DNSMasq path snapshot. The configuration may contain unreadable or unsupported routing sources; install both updated files if the feed is older.</div>':
+      rows.length?Array.from(zones,([domain,rules])=>{
+        const sources=new Set(rules.map(r=>r.source));
+        const endpoints=rules.map(r=>`<code>${esc(r.upstream)}</code>${sources.size>1?`<div class="muted">${esc(r.source)}</div>`:''}`).join('');
+        const source=sources.size===1?`<div class="muted">${esc(rules[0].source)}</div>`:'';
+        return `<div class="exception"><div><div class="muted">Matching domain</div><strong>${esc(domain)}</strong></div><div><div class="muted">Configured upstreams</div>${endpoints}${source}</div><span class="warn-pill">Conditional forwarding</span></div>`;
+      }).join(''):
+      '<div class="empty"><strong>No domain-scoped upstream rules</strong>No alternate upstream rules found in the inspected configuration.</div>';
+    const standard=pathsCurrent&&!direct?Number(d.dnsmasqStandardRules||0):0;
+    $('pathExceptionNote').textContent=(pathsCurrent&&!direct?
+      'Only matching domains use the listed upstreams. '+standard+' standard-upstream selection rule'+(standard===1?'':'s')+' (server=/domain/#) '+(standard===1?'is':'are')+' not counted as alternate upstreams. ': '')+
+      'Configuration evidence only; client query routing is not traced.';
   }
   function openInspector(id){const d=state.snapshot,r=(d?.activeResolvers||[]).find(x=>x.id===id)||(d?.resolvers||[]).find(x=>x.id===id);if(!r)return;
     $('inspectContent').innerHTML=`<h2>${esc(r.tls||r.id)} · ${esc(r.id)}</h2><p class="desc">Latest completed scheduled observation</p><div class="inspect-field"><span>Status</span><strong>${r.state==='ok'?'PASS':r.state==='fail'?'FAIL':'NOT OBSERVED'}</strong></div><div class="inspect-field"><span>DNS address</span><strong>${esc(r.ip)}:${esc(r.port)}</strong></div><div class="inspect-field"><span>TLS authentication</span><strong>${esc(r.tls)}</strong></div><div class="inspect-field"><span>Passed policy records</span><strong>${Number(r.policyPass||0)}</strong></div><div class="inspect-field"><span>Failed policy records</span><strong>${Number(r.policyFail||0)}</strong></div><p class="desc" style="margin-top:24px">The totals include repeated fast-confirmation probes where applicable. They are not unique DNS-policy counts.</p>`;
