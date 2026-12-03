@@ -21,7 +21,7 @@ set -u
 
 ## Set version for each Production Release ##
 readonly SCRIPT_VERSION=0.2.4
-readonly SCRIPT_VERSTAG="26120220"
+readonly SCRIPT_VERSTAG="26120221"
 readonly SCRIPT_NAME="ResolvGuard"
 # RESOLVGUARD WEBUI ASSET ResolvGuard.asp
 ## Set to "master" for Production Releases ##
@@ -3392,28 +3392,61 @@ EOF_RG_UNBOUND_STUBBY
     [ "$upstream" = stubby ]
 }
 
-# Unbound Manager replaces the direct Stubby servers-file declaration with
-# a single DNSMasq default forwarding endpoint. Reject any competing default
-# or domain-specific resolver, resolv-file, alternate upstream file or port=0;
-# otherwise a seemingly healthy LAN query might bypass monitored Stubby.
+# Unbound Manager supplies a single default DNSMasq forwarder. Well-formed
+# domain-scoped exceptions may use other literal-IP servers for those names;
+# they do not replace the default route. Reject other global upstreams,
+# ambiguous scopes and alternate resolver files before allowing WAN writes.
 _VerifyDNSMasqUnboundConfig_() {
+  local scoped_rules domain upstream
   [ -f "$DNSMASQ_MAIN" ] && [ ! -L "$DNSMASQ_MAIN" ] &&
     [ -r "$DNSMASQ_MAIN" ] || return 1
-  LC_ALL=C awk '
+
+  scoped_rules="$(LC_ALL=C awk '
     {
       line=$0
       sub(/^[[:space:]]+/, "", line)
       sub(/[[:space:]]+#.*$/, "", line)
       sub(/[[:space:]]+$/, "", line)
+      if (line=="" || substr(line,1,1)=="#") next
       if (line=="no-resolv") {no_resolv++; next}
       if (line=="server=127.0.0.1#53535") {forwarders++; next}
-      if (line ~ /^(server=|servers-file=|resolv-file=|port=0([[:space:]]|$))/) invalid=1
+      if (substr(line,1,7)=="server=") {
+        if (substr(line,1,8)!="server=/") {invalid=1; next}
+        entry=substr(line,9)
+        separator=index(entry,"/")
+        if (separator<=1) {invalid=1; next}
+        domain=substr(entry,1,separator-1)
+        upstream=substr(entry,separator+1)
+        # Only one DNS suffix and a literal-IP destination; reject wildcard,
+        # root, single-label and multi-suffix forwarding directives.
+        if (upstream=="" || index(upstream,"/") || length(domain)>253 ||
+            domain !~ /^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$/) {
+          invalid=1; next
+        }
+        print domain "|" upstream
+        next
+      }
+      if (line ~ /^(servers-file=|resolv-file=|rev-server=|conf-file=|conf-dir=|port=0([[:space:]]|$))/) invalid=1
     }
-    END {exit !(no_resolv==1 && forwarders==1 && !invalid)}
-  ' "$DNSMASQ_MAIN" || {
-    _Say_ 'LAN DNS NOT READY: DNSMasq Unbound path has conflicting or missing forwarding rules'
+    END {if (no_resolv!=1 || forwarders!=1 || invalid) exit 1}
+  ' "$DNSMASQ_MAIN")" || {
+    _Say_ 'LAN DNS NOT READY: DNSMasq has conflicting, ambiguous or missing forwarding rules'
     return 1
   }
+
+  # Do not interpret a syntactically scoped domain as a safe destination until
+  # it has passed the existing literal IPv4/IPv6 validators. These exceptions
+  # bypass managed WAN DoT; never include them in WAN health/switch decisions.
+  if [ -n "$scoped_rules" ]; then
+    while IFS='|' read -r domain upstream; do
+      if ! _IsValidIPv4_ "$upstream" && ! _IsValidIPv6_ "$upstream"; then
+        _Say_ "LAN DNS NOT READY: invalid domain-scoped upstream for $domain"
+        return 1
+      fi
+    done <<EOF_RG_DNSMASQ_SCOPED
+$scoped_rules
+EOF_RG_DNSMASQ_SCOPED
+  fi
   return 0
 }
 
@@ -6337,9 +6370,32 @@ EOF_RG_WEB_CONFIG
       auto-on|auto-off)
         rg_message='Failover state changed or authorization/safety checks rejected the request'
         if [ -z "$rg_a" ] && [ -z "$rg_b" ] && [ -z "$rg_c" ] && [ -z "$rg_d" ]; then
-          if [ "$rg_op" = auto-on ] && [ ! -e "$AUTO_FAILOVER_MARKER" ] &&
-             _EnableAutomaticFailover_ web; then
-            rg_result_status=success;rg_message='Automatic DNS failover enabled after policy and path verification'
+          if [ "$rg_op" = auto-on ] && [ ! -e "$AUTO_FAILOVER_MARKER" ]; then
+            # Preserve only a bounded, known safety diagnostic in the JSON
+            # response. The underlying command may print other internal data;
+            # never echo that complete output to the browser.
+            if rg_auto_output="$(_EnableAutomaticFailover_ web 2>&1)"; then
+              rg_result_status=success
+              rg_message='Automatic DNS failover enabled after policy and path verification'
+            else
+              rg_auto_reason="$(printf '%s\n' "$rg_auto_output" | LC_ALL=C awk '
+                /^LAN DNS NOT READY:/ && lan=="" {lan=$0}
+                /^INFRASTRUCTURE NOT READY:/ && infra=="" {infra=$0}
+                /^ERROR: / && error=="" {error=substr($0,8)}
+                END {
+                  if (lan!="") chosen=lan
+                  else if (infra!="") chosen=infra
+                  else chosen=error
+                  gsub(/[^ -~]/,"",chosen)
+                  if (length(chosen)>180) chosen=substr(chosen,1,180)
+                  print chosen
+                }
+              ')"
+              if [ -n "$rg_auto_reason" ]; then
+                rg_message="$rg_auto_reason"
+              fi
+              rg_notice "automatic failover blocked: $rg_message"
+            fi
           elif [ "$rg_op" = auto-off ] && [ -f "$AUTO_FAILOVER_MARKER" ] &&
                _DisableAutomaticFailover_ web; then
             rg_result_status=success;rg_message='Automatic DNS failover disabled; monitoring remains enabled'
