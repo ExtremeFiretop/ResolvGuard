@@ -21,7 +21,7 @@ set -u
 
 ## Set version for each Production Release ##
 readonly SCRIPT_VERSION=0.2.4
-readonly SCRIPT_VERSTAG="26120221"
+readonly SCRIPT_VERSTAG="26120222"
 readonly SCRIPT_NAME="ResolvGuard"
 # RESOLVGUARD WEBUI ASSET ResolvGuard.asp
 ## Set to "master" for Production Releases ##
@@ -3392,16 +3392,87 @@ EOF_RG_UNBOUND_STUBBY
     [ "$upstream" = stubby ]
 }
 
-# Unbound Manager supplies a single default DNSMasq forwarder. Well-formed
-# domain-scoped exceptions may use other literal-IP servers for those names;
-# they do not replace the default route. Reject other global upstreams,
-# ambiguous scopes and alternate resolver files before allowing WAN writes.
+# Diversion includes are not WAN DNS upstreams. At switch authorization and
+# before a WAN write, validate their *contents* rather than trusting a path.
+# Never call this from the once-per-minute dashboard publisher.
+_VerifyDiversionDNSMasqInclude_() {
+  local kind file bytes before after invalid_line
+  kind="$1"
+  case "$kind" in
+    allowlist|blockinglist|denylist) : ;;
+    *) return 1 ;;
+  esac
+  file="/opt/share/diversion/list/$kind.conf"
+  if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -r "$file" ]; then
+    _Say_ "LAN DNS NOT READY: Diversion $kind include is missing or unsafe"
+    return 1
+  fi
+  bytes=$(wc -c < "$file" 2>/dev/null) || return 1
+  case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$bytes" -gt 67108864 ]; then
+    _Say_ "LAN DNS NOT READY: Diversion $kind include exceeds safety size limit"
+    return 1
+  fi
+  # Protect the authorization decision from a file being rewritten while it
+  # is inspected. The same full check runs again before a managed WAN switch.
+  before=$(_SHA256Digest_ "$file" 2>/dev/null) || {
+    _Say_ "LAN DNS NOT READY: cannot fingerprint Diversion $kind include"
+    return 1
+  }
+  # Stream large local-only blocklists; do not materialize their contents in
+  # shell memory. Each include has one narrowly defined directive family.
+  # Unexpected routing, executable includes, DNS overrides or malformed names
+  # fail closed with a line number, never the contents of a blocking entry.
+  if ! invalid_line=$(LC_ALL=C awk -v kind="$kind" '
+    {
+      line=$0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line=="" || substr(line,1,1)=="#") next
+      if (length(line)>4096) {print NR; exit 1}
+      if (kind=="allowlist") {
+        if (substr(line,1,8)!="server=/") {print NR; exit 1}
+        entry=substr(line,9)
+        if (length(entry)<4 || substr(entry,length(entry)-1)!="/#") {print NR; exit 1}
+        domain=substr(entry,1,length(entry)-2)
+      } else {
+        if (substr(line,1,7)!="local=/") {print NR; exit 1}
+        entry=substr(line,8)
+        if (length(entry)<2 || substr(entry,length(entry))!="/") {print NR; exit 1}
+        domain=substr(entry,1,length(entry)-1)
+      }
+      # Simple DNS names only. Blocked/local-only zones can be single-label;
+      # server=/name/# still uses the configured default rather than a new IP.
+      if (length(domain)>253 || domain !~ /^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*$/ ||
+          domain ~ /[.][.]/) {print NR; exit 1}
+    }
+  ' "$file"); then
+    case "$invalid_line" in ''|*[!0-9]*) invalid_line=unknown ;; esac
+    _Say_ "LAN DNS NOT READY: Diversion $kind include has unsupported directive at line $invalid_line"
+    return 1
+  fi
+  after=$(_SHA256Digest_ "$file" 2>/dev/null) || {
+    _Say_ "LAN DNS NOT READY: cannot recheck Diversion $kind include"
+    return 1
+  }
+  if [ "$before" != "$after" ]; then
+    _Say_ "LAN DNS NOT READY: Diversion $kind include changed during verification"
+    return 1
+  fi
+  return 0
+}
+
+# Unbound Manager supplies a single DNSMasq default forwarder. Domain-scoped
+# IP exceptions are permitted; general includes are allowed ONLY for the
+# three explicitly named Diversion files after their contents pass validation.
+# The 'report' mode reads ONLY the main file, intentionally leaving exclusive
+# path verification unproven when there are uninspected general includes.
 _VerifyDNSMasqUnboundConfig_() {
-  local scoped_rules domain upstream
+  local records kind first second includes
   [ -f "$DNSMASQ_MAIN" ] && [ ! -L "$DNSMASQ_MAIN" ] &&
     [ -r "$DNSMASQ_MAIN" ] || return 1
 
-  scoped_rules="$(LC_ALL=C awk '
+  records="$(LC_ALL=C awk '
     {
       line=$0
       sub(/^[[:space:]]+/, "", line)
@@ -3417,16 +3488,24 @@ _VerifyDNSMasqUnboundConfig_() {
         if (separator<=1) {invalid=1; next}
         domain=substr(entry,1,separator-1)
         upstream=substr(entry,separator+1)
-        # Only one DNS suffix and a literal-IP destination; reject wildcard,
-        # root, single-label and multi-suffix forwarding directives.
         if (upstream=="" || index(upstream,"/") || length(domain)>253 ||
             domain !~ /^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$/) {
           invalid=1; next
         }
-        print domain "|" upstream
+        print "scope|" domain "|" upstream
         next
       }
-      if (line ~ /^(servers-file=|resolv-file=|rev-server=|conf-file=|conf-dir=|port=0([[:space:]]|$))/) invalid=1
+      if (substr(line,1,10)=="conf-file=") {
+        path=substr(line,11)
+        if (path=="/opt/share/diversion/list/allowlist.conf") name="allowlist"
+        else if (path=="/opt/share/diversion/list/blockinglist.conf") name="blockinglist"
+        else if (path=="/opt/share/diversion/list/denylist.conf") name="denylist"
+        else {invalid=1; next}
+        if (seen[name]++) {invalid=1; next}
+        print "include|" name
+        next
+      }
+      if (line ~ /^(servers-file=|resolv-file=|rev-server=|conf-dir=|conf-script=|port=0([[:space:]]|$))/) invalid=1
     }
     END {if (no_resolv!=1 || forwarders!=1 || invalid) exit 1}
   ' "$DNSMASQ_MAIN")" || {
@@ -3434,18 +3513,30 @@ _VerifyDNSMasqUnboundConfig_() {
     return 1
   }
 
-  # Do not interpret a syntactically scoped domain as a safe destination until
-  # it has passed the existing literal IPv4/IPv6 validators. These exceptions
-  # bypass managed WAN DoT; never include them in WAN health/switch decisions.
-  if [ -n "$scoped_rules" ]; then
-    while IFS='|' read -r domain upstream; do
-      if ! _IsValidIPv4_ "$upstream" && ! _IsValidIPv6_ "$upstream"; then
-        _Say_ "LAN DNS NOT READY: invalid domain-scoped upstream for $domain"
-        return 1
-      fi
-    done <<EOF_RG_DNSMASQ_SCOPED
-$scoped_rules
-EOF_RG_DNSMASQ_SCOPED
+  includes=0
+  if [ -n "$records" ]; then
+    while IFS='|' read -r kind first second; do
+      case "$kind" in
+        scope)
+          if ! _IsValidIPv4_ "$second" && ! _IsValidIPv6_ "$second"; then
+            _Say_ "LAN DNS NOT READY: invalid domain-scoped upstream for $first"
+            return 1
+          fi ;;
+        include)
+          includes=1
+          if [ "${1:-}" != report ]; then
+            _VerifyDiversionDNSMasqInclude_ "$first" || return 1
+          fi ;;
+        *) return 1 ;;
+      esac
+    done <<EOF_RG_DNSMASQ_RECORDS
+$records
+EOF_RG_DNSMASQ_RECORDS
+  fi
+  # A lightweight status snapshot must never claim that uninspected includes
+  # have been verified. Authorization and actual switching do the full scan.
+  if [ "${1:-}" = report ] && [ "$includes" -eq 1 ]; then
+    return 1
   fi
   return 0
 }
@@ -3780,7 +3871,7 @@ _VerifyLANForwardingConfig_() {
     # Validate DNSMasq's exclusive Unbound default first, then the effective
     # Unbound root zone. Fail closed on recursion, forwarding elsewhere,
     # missing/unreadable include files or an unavailable Unbound daemon.
-    _VerifyDNSMasqUnboundConfig_ || return 1
+    _VerifyDNSMasqUnboundConfig_ "${1:-}" || return 1
     _UnboundStubbyProduction_ || {
       _Say_ 'LAN DNS NOT READY: active Unbound root forwarding to Stubby is unverified'
       return 1
@@ -6851,7 +6942,7 @@ EOF_RG_DNSMASQ_PATH
     dnsmasq_verified=false
     dnsmasq_unbound_configured=false
     strict_dot_verified=false
-    if _VerifyLANForwardingConfig_ >/dev/null 2>&1; then
+    if _VerifyLANForwardingConfig_ report >/dev/null 2>&1; then
       dnsmasq_verified=true
     fi
     unbound_info=$(unbound_path)
@@ -6859,7 +6950,7 @@ EOF_RG_DNSMASQ_PATH
 $unbound_info
 EOF_UNBOUND
     if [ "$unbound_route" = dnsmasq ] &&
-       _VerifyDNSMasqUnboundConfig_ >/dev/null 2>&1; then
+       _VerifyDNSMasqUnboundConfig_ report >/dev/null 2>&1; then
       dnsmasq_unbound_configured=true
     fi
     if _IsStrictProductionDoT_ >/dev/null 2>&1; then
