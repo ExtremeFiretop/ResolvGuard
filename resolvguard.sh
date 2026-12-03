@@ -21,7 +21,7 @@ set -u
 
 ## Set version for each Production Release ##
 readonly SCRIPT_VERSION=0.2.4
-readonly SCRIPT_VERSTAG="26120219"
+readonly SCRIPT_VERSTAG="26120220"
 readonly SCRIPT_NAME="ResolvGuard"
 # RESOLVGUARD WEBUI ASSET ResolvGuard.asp
 ## Set to "master" for Production Releases ##
@@ -4799,8 +4799,7 @@ _IsInstalledWebUIMounted_() (
   [ -f "$target" ] && [ ! -L "$target" ] || exit 1
   [ -f /www/require/modules/menuTree.js ] &&
     grep -Fq 'tabName: "ResolvGuard"' /www/require/modules/menuTree.js || exit 1
-  _RGManual_ hook-current >/dev/null 2>&1 || exit 1
-  _RGWebConfig_ hook-current >/dev/null 2>&1 || exit 1
+  _RGServiceHookCurrent_ >/dev/null 2>&1 || exit 1
   for title in /www/user/user*.title; do
     [ -f "$title" ] || continue
     [ "$(cat "$title" 2>/dev/null)" = ResolvGuard ] || continue
@@ -5698,14 +5697,107 @@ _ReconcileBootState_() (
 )
 
 
+# RESOLVGUARD WEBUI SERVICE EVENT BEGIN
+# One owned firmware hook for all authenticated WebUI actions. Exact allowlist:
+# unrelated Merlin/addon service events never enter ResolvGuard. The migration
+# recognizes only the three original owned lines; unknown edits fail closed.
+_RGServiceHookLine_() {
+  printf '%s\n' 'case "$1:$2" in start:ResolvGuardManualCheck|start:ResolvGuardCfg|start:ResolvGuardDNSSEC) /jffs/addons/ResolvGuard.d/resolvguard.sh service-event "$@" & ;; esac # RESOLVGUARD'
+}
+_RGServiceHookLegacyLines_() {
+  printf '%s\n' \
+    'case "$1:$2" in start:ResolvGuardManualCheck) /jffs/addons/ResolvGuard.d/resolvguard.sh webui manual-run & ;; esac # RESOLVGUARD MANUAL' \
+    'case "$1:$2" in start:ResolvGuardCfg) /jffs/addons/ResolvGuard.d/resolvguard.sh webui config-run & ;; esac # RESOLVGUARD CONFIG' \
+    'case "$1:$2" in start:ResolvGuardDNSSEC) /jffs/addons/ResolvGuard.d/resolvguard.sh webui dnssec-run & ;; esac # RESOLVGUARD DNSSEC'
+}
+# Detect both duplicates and collisions (including edited previous hooks) before
+# *any* modification. Do not remove lines by substring or by marker alone.
+_RGServiceHookAudit_() {
+  local path new old1 old2 old3
+  path="$1"; new="$(_RGServiceHookLine_)"
+  old1=$(_RGServiceHookLegacyLines_ | sed -n '1p')
+  old2=$(_RGServiceHookLegacyLines_ | sed -n '2p')
+  old3=$(_RGServiceHookLegacyLines_ | sed -n '3p')
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  awk -v new="$new" -v a="$old1" -v b="$old2" -v c="$old3" '
+    $0==new {n++;next}
+    $0==a {i++;next}
+    $0==b {j++;next}
+    $0==c {k++;next}
+    index($0,"ResolvGuardManualCheck") ||
+    index($0,"ResolvGuardCfg") ||
+    index($0,"ResolvGuardDNSSEC") ||
+    index($0,"# RESOLVGUARD") ||
+    index($0,"/jffs/addons/ResolvGuard.d/resolvguard.sh service-event") {bad=1}
+    END {if (bad || n>1 || i>1 || j>1 || k>1) exit 1;
+         printf "%d|%d|%d|%d\n",n+0,i+0,j+0,k+0}
+  ' "$path"
+}
+_RGServiceHookCurrent_() {
+  local counts
+  [ -f /jffs/scripts/service-event ] && [ ! -L /jffs/scripts/service-event ] || return 1
+  counts=$(_RGServiceHookAudit_ /jffs/scripts/service-event) || return 1
+  [ "$counts" = '1|0|0|0' ]
+}
+_RGServiceHookUpdate_() (
+  umask 077
+  action="$1"
+  case "$action" in install|remove) : ;; *) return 2 ;; esac
+  [ "$ROOT" = "$INSTALL_ROOT" ] || { _Fail_ 'Service hook only managed by installed ResolvGuard'; exit 1; }
+  hook=/jffs/scripts/service-event
+  lock=/tmp/addonwebui.lock
+  [ -d /jffs/scripts ] && [ ! -L /jffs/scripts ] || exit 1
+  [ ! -L "$hook" ] && { [ ! -e "$hook" ] || [ -f "$hook" ]; } || exit 1
+  [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 1
+  exec 9> "$lock" && flock -x 9 || exit 1
+  # Recheck after taking the shared MerlinAU-compatible edit lock.
+  [ ! -L "$hook" ] && { [ ! -e "$hook" ] || [ -f "$hook" ]; } || exit 1
+  if [ -f "$hook" ]; then
+    counts=$(_RGServiceHookAudit_ "$hook") || {
+      _Fail_ 'Unknown or duplicate ResolvGuard service-event hook; unchanged'; exit 1;
+    }
+  else counts='0|0|0|0'; fi
+  case "$action:$counts" in
+    install:1\|0\|0\|0|remove:0\|0\|0\|0) exit 0 ;;
+  esac
+  new="$(_RGServiceHookLine_)"
+  old1=$(_RGServiceHookLegacyLines_ | sed -n '1p')
+  old2=$(_RGServiceHookLegacyLines_ | sed -n '2p')
+  old3=$(_RGServiceHookLegacyLines_ | sed -n '3p')
+  stage=/jffs/scripts/.service-event-resolvguard-$$
+  [ ! -e "$stage" ] && [ ! -L "$stage" ] || exit 1
+  trap 'rm -f "$stage"' EXIT
+  if [ -f "$hook" ]; then
+    # Discard only exact owned versions; copy everything else byte-for-byte
+    # at the line level, retaining existing unrelated addon actions.
+    awk -v n="$new" -v a="$old1" -v b="$old2" -v c="$old3" \
+      '$0!=n && $0!=a && $0!=b && $0!=c {print}' "$hook" > "$stage" || exit 1
+  else
+    printf '#!/bin/sh\n' > "$stage" || exit 1
+  fi
+  if [ "$action" = install ]; then printf '%s\n' "$new" >> "$stage" || exit 1; fi
+  sh -n "$stage" && chmod 755 "$stage" || exit 1
+  [ ! -L "$hook" ] && { [ ! -e "$hook" ] || [ -f "$hook" ]; } || exit 1
+  mv -f "$stage" "$hook" || exit 1
+)
+_RGServiceEvent_() {
+  # Firmware passes: start, <authenticated service event>. Any unknown event
+  # is ignored, not reinterpreted as an arbitrary ResolvGuard CLI command.
+  case "${1:-}:${2:-}" in
+    start:ResolvGuardManualCheck) _RGManual_ run ;;
+    start:ResolvGuardCfg) _RGWebConfig_ apply ;;
+    start:ResolvGuardDNSSEC) _RGWebDNSSEC_ run ;;
+    *) return 0 ;;
+  esac
+}
+# RESOLVGUARD WEBUI SERVICE EVENT END
+
 # RESOLVGUARD WEBUI MANUAL CHECK BEGIN
 # Manual WebUI checks reuse the policy/authenticated-DoT probe engine but never
 # the DNS health watchdog/failover state machine. All work runs in subshells.
 _RGManual_() (
   umask 077
   RG_M_DATA="${RUNTIME}/webui"
-  RG_M_HOOK=/jffs/scripts/service-event
-  RG_M_LOCK=/tmp/addonwebui.lock
 
   message() { printf '%s\n' "ResolvGuard WebUI manual: $*" >&2; }
   quote() {
@@ -5747,53 +5839,6 @@ _RGManual_() (
     } | atomic
     message "$1"
     return 1
-  }
-  hook_body() {
-    printf '%s\n' 'case "$1:$2" in start:ResolvGuardManualCheck) /jffs/addons/ResolvGuard.d/resolvguard.sh webui manual-run & ;; esac # RESOLVGUARD MANUAL'
-  }
-  hook_current() {
-    [ -f "$RG_M_HOOK" ] && [ ! -L "$RG_M_HOOK" ] || return 1
-    [ "$(grep -Fxc "$(hook_body)" "$RG_M_HOOK" || :)" = 1 ] &&
-      [ "$(grep -Fc '# RESOLVGUARD MANUAL' "$RG_M_HOOK" || :)" = 1 ] &&
-      [ "$(grep -Fc ResolvGuardManualCheck "$RG_M_HOOK" || :)" = 1 ]
-  }
-  update_hook() {
-    action="$1"
-    [ "$ROOT" = /jffs/addons/ResolvGuard.d ] || { message 'expected installed ResolvGuard path'; return 1; }
-    [ ! -L "$RG_M_HOOK" ] && { [ ! -e "$RG_M_HOOK" ] || [ -f "$RG_M_HOOK" ]; } || {
-      message 'unsafe service-event file'; return 1;
-    }
-    [ -d /jffs/scripts ] && [ ! -L /jffs/scripts ] || { message 'scripts directory missing or unsafe'; return 1; }
-    exec 9> "$RG_M_LOCK" && flock -x 9 || return 1
-    compact="$(hook_body)"
-    count_compact=0; count_tag=0; count_action=0
-    if [ -f "$RG_M_HOOK" ]; then
-      count_compact=$(grep -Fxc "$compact" "$RG_M_HOOK" || :)
-      count_tag=$(grep -Fc '# RESOLVGUARD MANUAL' "$RG_M_HOOK" || :)
-      count_action=$(grep -Fc ResolvGuardManualCheck "$RG_M_HOOK" || :)
-    fi
-    [ "$count_compact" -le 1 ] && [ "$count_tag" -eq "$count_compact" ] &&
-      [ "$count_action" -eq "$count_compact" ] || {
-        message 'unrecognized or duplicate service-event manual hook'; return 1;
-      }
-    if [ "$count_compact" -eq 1 ] && [ "$action" = install ]; then
-      return 0
-    fi
-    if [ "$count_compact" -eq 0 ] && [ "$action" = remove ]; then
-      return 0
-    fi
-    staged=/jffs/scripts/.service-event-resolvguard-manual-$$
-    [ ! -e "$staged" ] && [ ! -L "$staged" ] || return 1
-    if [ -f "$RG_M_HOOK" ]; then
-      awk -v owned="$compact" '$0 != owned {print}' "$RG_M_HOOK" > "$staged" || return 1
-    else
-      printf '#!/bin/sh\n' > "$staged" || return 1
-    fi
-    if [ "$action" = install ]; then
-      printf '\n%s\n' "$compact" >> "$staged" || return 1
-    fi
-    chmod 755 "$staged" && mv -f "$staged" "$RG_M_HOOK" || { rm -f "$staged"; return 1; }
-    return 0
   }
   run() {
     [ "$ROOT" = /jffs/addons/ResolvGuard.d ] || { message 'not running from installed add-on';return 1; }
@@ -5897,9 +5942,6 @@ _RGManual_() (
   case "${1:-}" in
     run) run ;;
     status) [ -f "$RG_M_DATA/manual.htm" ] && [ ! -L "$RG_M_DATA/manual.htm" ] && cat "$RG_M_DATA/manual.htm" || { message 'no manual health check result yet';return 1; } ;;
-    hook-install) update_hook install ;;
-    hook-remove) update_hook remove ;;
-    hook-current) hook_current ;;
     *) message 'Usage: webui [manual-run|manual-status]';return 2 ;;
   esac
 )
@@ -5910,8 +5952,6 @@ _RGManual_() (
 _RGWebDNSSEC_() (
   umask 077
   RG_D_DATA="$RUNTIME/webui"
-  RG_D_HOOK=/jffs/scripts/service-event
-  RG_D_LOCK=/tmp/addonwebui.lock
   message() { printf '%s\n' "ResolvGuard WebUI DNSSEC: $*" >&2; }
   quote() {
     printf '%s' "$1" | LC_ALL=C awk '
@@ -5951,46 +5991,6 @@ _RGWebDNSSEC_() (
     } | atomic
     message "$1"
     return 1
-  }
-  hook_body() {
-    printf '%s\n' 'case "$1:$2" in start:ResolvGuardDNSSEC) /jffs/addons/ResolvGuard.d/resolvguard.sh webui dnssec-run & ;; esac # RESOLVGUARD DNSSEC'
-  }
-  hook_current() {
-    [ -f "$RG_D_HOOK" ] && [ ! -L "$RG_D_HOOK" ] || return 1
-    [ "$(grep -Fxc "$(hook_body)" "$RG_D_HOOK" || :)" = 1 ] &&
-      [ "$(grep -Fc '# RESOLVGUARD DNSSEC' "$RG_D_HOOK" || :)" = 1 ] &&
-      [ "$(grep -Fc ResolvGuardDNSSEC "$RG_D_HOOK" || :)" = 1 ]
-  }
-  update_hook() {
-    rg_action="$1"
-    [ "$ROOT" = /jffs/addons/ResolvGuard.d ] || { message 'expected installed ResolvGuard path'; return 1; }
-    [ ! -L "$RG_D_HOOK" ] && { [ ! -e "$RG_D_HOOK" ] || [ -f "$RG_D_HOOK" ]; } || {
-      message 'unsafe service-event file'; return 1;
-    }
-    [ -d /jffs/scripts ] && [ ! -L /jffs/scripts ] || return 1
-    exec 9> "$RG_D_LOCK" && flock -x 9 || return 1
-    rg_owned="$(hook_body)"
-    rg_count=0;rg_tag=0;rg_event=0
-    if [ -f "$RG_D_HOOK" ]; then
-      rg_count=$(grep -Fxc "$rg_owned" "$RG_D_HOOK" || :)
-      rg_tag=$(grep -Fc '# RESOLVGUARD DNSSEC' "$RG_D_HOOK" || :)
-      rg_event=$(grep -Fc 'ResolvGuardDNSSEC' "$RG_D_HOOK" || :)
-    fi
-    [ "$rg_count" -le 1 ] && [ "$rg_tag" -eq "$rg_count" ] &&
-      [ "$rg_event" -eq "$rg_count" ] || {
-      message 'unrecognized or duplicate DNSSEC service hook'; return 1;
-    }
-    if [ "$rg_count" -eq 1 ] && [ "$rg_action" = install ]; then return 0; fi
-    if [ "$rg_count" -eq 0 ] && [ "$rg_action" = remove ]; then return 0; fi
-    rg_stage=/jffs/scripts/.service-event-resolvguard-dnssec-$$
-    [ ! -e "$rg_stage" ] && [ ! -L "$rg_stage" ] || return 1
-    if [ -f "$RG_D_HOOK" ]; then
-      awk -v owned="$rg_owned" '$0 != owned {print}' "$RG_D_HOOK" > "$rg_stage" || return 1
-    else
-      printf '#!/bin/sh\n' > "$rg_stage" || return 1
-    fi
-    if [ "$rg_action" = install ]; then printf '\n%s\n' "$rg_owned" >> "$rg_stage" || return 1; fi
-    chmod 755 "$rg_stage" && mv -f "$rg_stage" "$RG_D_HOOK" || { rm -f "$rg_stage"; return 1; }
   }
   run() {
     [ "$ROOT" = /jffs/addons/ResolvGuard.d ] || { message 'not running from installed add-on'; return 1; }
@@ -6086,9 +6086,6 @@ _RGWebDNSSEC_() (
     status) [ -f "$RG_D_DATA/dnssec.htm" ] && [ ! -L "$RG_D_DATA/dnssec.htm" ] && cat "$RG_D_DATA/dnssec.htm" || {
       message 'No DNSSEC diagnostic result yet'; return 1;
     } ;;
-    hook-install) update_hook install ;;
-    hook-remove) update_hook remove ;;
-    hook-current) hook_current ;;
     *) message 'Usage: webui [dnssec-run|dnssec-status]'; return 2 ;;
   esac
 )
@@ -6101,8 +6098,6 @@ _RGWebDNSSEC_() (
 _RGWebConfig_() (
   umask 077
   rg_dir="$RUNTIME/webui"
-  rg_hook=/jffs/scripts/service-event
-  rg_lock=/tmp/addonwebui.lock
   rg_result="$rg_dir/config-action.htm"
   rg_config="$rg_dir/config.htm"
   # Merlin ASUSWRT shared add-on transport, also used by MerlinAU.
@@ -6270,50 +6265,6 @@ _RGWebConfig_() (
       esac
       printf ',"completedEpoch":%s}\n' "$(date +%s 2>/dev/null || printf 0)"
     ) | rg_atomic "$rg_result"
-  }
-  rg_hook_body() {
-    printf '%s\n' 'case "$1:$2" in start:ResolvGuardCfg) /jffs/addons/ResolvGuard.d/resolvguard.sh webui config-run & ;; esac # RESOLVGUARD CONFIG'
-  }
-  rg_hook_current() {
-    [ -f "$rg_hook" ] && [ ! -L "$rg_hook" ] || return 1
-    [ "$(grep -Fxc "$(rg_hook_body)" "$rg_hook" || :)" = 1 ] &&
-      [ "$(grep -Fc '# RESOLVGUARD CONFIG' "$rg_hook" || :)" = 1 ] &&
-      [ "$(grep -Fc ResolvGuardCfg "$rg_hook" || :)" = 1 ]
-  }
-  rg_hook_update() {
-    rg_verb="$1"
-    [ "$ROOT" = "$INSTALL_ROOT" ] || return 1
-    [ -d /jffs/scripts ] && [ ! -L /jffs/scripts ] || return 1
-    [ ! -L "$rg_hook" ] && { [ ! -e "$rg_hook" ] || [ -f "$rg_hook" ]; } || return 1
-    exec 9> "$rg_lock" && flock -x 9 || return 1
-    rg_line="$(rg_hook_body)"
-    rg_nline=0; rg_ntag=0; rg_naction=0
-    if [ -f "$rg_hook" ]; then
-      rg_nline=$(grep -Fxc "$rg_line" "$rg_hook" || :)
-      rg_ntag=$(grep -Fc '# RESOLVGUARD CONFIG' "$rg_hook" || :)
-      rg_naction=$(grep -Fc ResolvGuardCfg "$rg_hook" || :)
-    fi
-    [ "$rg_nline" -le 1 ] && [ "$rg_ntag" -eq "$rg_nline" ] &&
-      [ "$rg_naction" -eq "$rg_nline" ] || {
-        rg_notice 'unrecognized or duplicate config hook'; return 1;
-      }
-    if [ "$rg_nline" -eq 1 ] && [ "$rg_verb" = install ]; then
-      return 0
-    fi
-    if [ "$rg_nline" -eq 0 ] && [ "$rg_verb" = remove ]; then
-      return 0
-    fi
-    rg_stage=/jffs/scripts/.service-event-resolvguard-config-$$
-    [ ! -e "$rg_stage" ] && [ ! -L "$rg_stage" ] || return 1
-    if [ -f "$rg_hook" ]; then
-      awk -v owned="$rg_line" '$0 != owned {print}' "$rg_hook" > "$rg_stage" || return 1
-    else
-      printf '#!/bin/sh\n' > "$rg_stage" || return 1
-    fi
-    if [ "$rg_verb" = install ]; then
-      printf '\n%s\n' "$rg_line" >> "$rg_stage" || return 1
-    fi
-    chmod 755 "$rg_stage" && mv -f "$rg_stage" "$rg_hook" || { rm -f "$rg_stage"; return 1; }
   }
   rg_apply() {
     rg_notice 'received firmware configuration event'
@@ -6500,9 +6451,6 @@ EOF_RG_WEB_CONFIG
   }
   case "${1:-}" in
     snapshot) rg_snapshot ;;
-    hook-install) rg_hook_update install ;;
-    hook-remove) rg_hook_update remove ;;
-    hook-current) rg_hook_current ;;
     apply) rg_apply ;;
     *) return 1 ;;
   esac
@@ -7176,12 +7124,12 @@ EOF_RG_PATH_SUMMARY
   case "${1:-help}" in
     publish) publish ;;
     bootstrap) _BootstrapExistingWebUI_ ;;
-    mount) mount_page && _RGManual_ hook-install && _RGWebConfig_ hook-install && _RGWebDNSSEC_ hook-install ;;
-    unmount) _RGWebDNSSEC_ hook-remove && _RGWebConfig_ hook-remove && _RGManual_ hook-remove && unmount_page ;;
+    mount) mount_page && _RGServiceHookUpdate_ install ;;
+    unmount) _RGServiceHookUpdate_ remove && unmount_page ;;
     startup)
       i=0
       while [ "$i" -lt 6 ]; do
-        if [ -d "$RG_WEB" ] && [ -f "$RG_MENU" ] && mount_page && _RGManual_ hook-install && _RGWebConfig_ hook-install && _RGWebDNSSEC_ hook-install; then
+        if [ -d "$RG_WEB" ] && [ -f "$RG_MENU" ] && mount_page && _RGServiceHookUpdate_ install; then
           publish || :
           exit 0
         fi
@@ -8692,11 +8640,11 @@ _UninstallLocked_() {
   # Remove only ResolvGuard-owned WebUI resources before deleting the add-on.
   if { [ -f "$ROOT/ResolvGuard.asp" ] && [ ! -L "$ROOT/ResolvGuard.asp" ]; } ||
      { [ -f "$ROOT/webui/ResolvGuard.asp" ] && [ ! -L "$ROOT/webui/ResolvGuard.asp" ]; } ||
-     { [ -f /jffs/scripts/service-event ] &&
-       { grep -Fq '# RESOLVGUARD MANUAL' /jffs/scripts/service-event ||
-         grep -Fq '# RESOLVGUARD CONFIG' /jffs/scripts/service-event ||
+     { [ -f /jffs/scripts/service-event ] && [ ! -L /jffs/scripts/service-event ] &&
+       { grep -Fq '# RESOLVGUARD' /jffs/scripts/service-event ||
          grep -Fq 'ResolvGuardManualCheck' /jffs/scripts/service-event ||
-         grep -Fq 'ResolvGuardCfg' /jffs/scripts/service-event; }; }; then
+         grep -Fq 'ResolvGuardCfg' /jffs/scripts/service-event ||
+         grep -Fq 'ResolvGuardDNSSEC' /jffs/scripts/service-event; }; }; then
     _RGWebUI_ unmount || {
       _Fail_ 'WebUI cleanup failed; installation retained for inspection'
       return 1
@@ -9513,6 +9461,10 @@ case "${1:-menu}" in
   install|menu|uninstall|amtmupdate|develop|stable|help|-h|--help) : ;;
   startup|scheduled-check)
     _IsInstallationComplete_ || { _Fail_ 'Install ResolvGuard before enabling unattended operation'; exit 1; } ;;
+  service-event)
+    # ASUS already invoked an installed service hook. Never auto-install an
+    # addon as a side effect of a firmware event.
+    [ "$ROOT" = "$INSTALL_ROOT" ] && _IsInstallationComplete_ || exit 1 ;;
   *) if [ "$ROOT" = "$INSTALL_ROOT" ]; then
       _IsInstallationComplete_ || _InstallResolvGuard_ || exit 1
      fi ;;
@@ -9561,6 +9513,9 @@ case "${1:-menu}" in
   policy) _ManagePolicy_ "${2:-status}" ;;
   startup) _ScheduleStartup_ ;;
   scheduled-check) _RunScheduledCheck_ ;;
+  service-event)
+    [ "$ROOT" = "$INSTALL_ROOT" ] && _IsInstallationComplete_ || exit 1
+    _RGServiceEvent_ "${2:-}" "${3:-}" ;;
   webui)
     case "${2:-status}" in
       config-run) _RGWebConfig_ apply ;;
