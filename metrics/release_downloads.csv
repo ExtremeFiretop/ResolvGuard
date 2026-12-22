@@ -73,3 +73,5 @@ snapshot_date,snapshot_time_utc,tag,published_at,kind,asset_name,asset_id,downlo
 2026-12-20,2026-12-20T02:58:25Z,v0.2.3,2026-11-22T06:43:09Z,update,ResolvGuard-update.sh,778154294,6
 2026-12-21,2026-12-21T03:19:23Z,v0.2.3,2026-11-22T06:43:09Z,install,ResolvGuard-install.sh,778154293,11
 2026-12-21,2026-12-21T03:19:23Z,v0.2.3,2026-11-22T06:43:09Z,update,ResolvGuard-update.sh,778154294,7
+2026-12-22,2026-12-22T04:57:55Z,v0.2.3,2026-11-22T06:43:09Z,install,ResolvGuard-install.sh,778154293,11
+2026-12-22,2026-12-22T04:57:55Z,v0.2.3,2026-11-22T06:43:09Z,update,ResolvGuard-update.sh,778154294,7
